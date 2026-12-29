@@ -125,7 +125,7 @@ class SessionClockTest {
     }
 
     @Test fun eldBurstsKeepSampleCadenceWithinReceiverAndPcmCapacityAcrossRtpWrap() {
-        for (delayUs in listOf(100_000L, 120_000L, 150_000L)) {
+        for (delayUs in listOf(70_000L, 100_000L, 120_000L, 150_000L)) {
             val clock = SessionClock(playoutDelayUs = delayUs)
             val capacity = (44_100L * delayUs / (480 * 1_000_000L) + 8).toInt()
             if (delayUs == 120_000L) assertEquals(19, capacity)
@@ -250,5 +250,113 @@ class SessionClockTest {
         clock.audioPresentationTimeUs(123, 44_100, 2_000_000)
         assertWithinUs(firstVideo + 1_000_000,
             clock.videoPresentationTimeUs(after(bootEpoch, 1_000_000) - SessionClock.NTP_EPOCH_OFFSET, 2_000_000))
+    }
+
+    @Test fun aSingleTimingOutlierOrReorderedReplyCannotMoveTheSharedClock() {
+        val clock = SessionClock()
+        assertTrue(clock.observeTiming(bootEpoch, bootEpoch, 990_000, 1_010_000))
+        val outlier = after(bootEpoch, 61_000_000)
+        assertFalse(clock.observeTiming(outlier, outlier, 1_999_000, 2_001_000))
+        assertFalse(clock.observeTiming(outlier, outlier, 1_999_000, 2_001_000))
+        assertFalse(clock.observeTiming(outlier, outlier, 1_998_000, 2_002_000))
+        val valid = after(bootEpoch, 2_000_000)
+        assertTrue(clock.observeTiming(valid, valid, 2_990_000, 3_010_000))
+        assertEquals(3_000_000L, clock.remoteNtpToLocalUs(valid))
+    }
+
+    @Test fun consistentIndependentSamplesRecoverFromARealClockStep() {
+        val clock = SessionClock()
+        assertTrue(clock.observeTiming(bootEpoch, bootEpoch, 999_000, 1_001_000))
+        val step = after(bootEpoch, -120_000_000)
+        assertFalse(clock.observeTiming(step, step, 1_990_000, 2_010_000))
+        val confirmed = after(step, 1_000_000)
+        assertTrue(clock.observeTiming(confirmed, confirmed, 2_990_000, 3_010_000))
+        assertEquals(3_000_000L, clock.remoteNtpToLocalUs(confirmed))
+        clock.reset()
+        assertTrue(clock.observeTiming(bootEpoch, bootEpoch, 0, 2_000))
+        assertEquals(1_000L, clock.remoteNtpToLocalUs(bootEpoch))
+    }
+
+    @Test fun acquiringTimingDuringPlayoutPreservesExistingAudioAndVideoCadence() {
+        val clock = SessionClock()
+        clock.updateAudioSync(0, bootEpoch, 1_000_000)
+        val first = clock.audioPresentationTimeUs(0, 48_000, 1_000_000)
+        val mirrorEpoch = bootEpoch - SessionClock.NTP_EPOCH_OFFSET
+        assertEquals(first, clock.videoPresentationTimeUs(mirrorEpoch, 1_000_000))
+        val remote = after(bootEpoch, 125_000)
+        assertTrue(clock.observeTiming(remote, remote, 1_040_000, 1_060_000))
+        assertEquals(1_050_000L, clock.remoteNtpToLocalUs(remote))
+        assertEquals(first + 125_000, clock.audioPresentationTimeUs(6000, 48_000, 1_125_000))
+        assertEquals(first + 125_000, clock.videoPresentationTimeUs(after(mirrorEpoch, 125_000), 1_125_000))
+    }
+
+    @Test fun longSessionsKeepFractionalCadenceAcrossMultipleRtpWrapsWithAndWithoutSync() {
+        for (sync in listOf(false, true)) {
+            val clock = SessionClock()
+            val start = 0xffff_f000L
+            if (sync) clock.updateAudioSync(start, bootEpoch, 1_000_000)
+            val first = clock.audioPresentationTimeUs(start, 44_100, 1_000_000)
+            // Spaced checkpoints, each less than half an RTP period apart.
+            repeat(12) { index ->
+                val samples = (index + 1L) * 1_000_000_001L
+                val elapsedUs = samples * 1_000_000L / 44_100
+                val arrivalUs = 1_000_000L + elapsedUs + 30_000
+                val pts = clock.audioPresentationTimeUs((start + samples) and 0xffff_ffffL, 44_100, arrivalUs)
+                assertEquals(first + elapsedUs, pts)
+            }
+        }
+    }
+
+    @Test fun localRtpFallbackIsUnaffectedByVideoAcquiringTiming() {
+        val clock = SessionClock()
+        val first = clock.audioPresentationTimeUs(0, 48_000, 1_000_000)
+        val mirrorEpoch = bootEpoch - SessionClock.NTP_EPOCH_OFFSET
+        assertEquals(first, clock.videoPresentationTimeUs(mirrorEpoch, 1_000_000))
+        val remote = after(bootEpoch, 125_000)
+        assertTrue(clock.observeTiming(remote, remote, 1_040_000, 1_060_000))
+        assertEquals(first + 125_000, clock.audioPresentationTimeUs(6000, 48_000, 1_125_000))
+        assertTrue(clock.updateAudioSync(6000, remote, 1_125_000))
+        val audio = clock.audioPresentationTimeUs(9000, 48_000, 1_187_500)
+        assertEquals(first + 187_500, audio)
+        assertEquals(audio, clock.videoPresentationTimeUs(after(mirrorEpoch, 187_500), 1_187_500))
+    }
+
+    @Test fun syncReorderingIsIgnoredAcrossNtpWrapAndExpiredSyncCanRestart() {
+        val clock = SessionClock()
+        val before = -(1L shl 31) // 0.5 seconds before the NTP era rolls over
+        val next = after(before, 1_000_000)
+        assertTrue(clock.updateAudioSync(0, before, 1_000_000))
+        val first = clock.audioPresentationTimeUs(0, 48_000, 1_000_000)
+        assertTrue(clock.updateAudioSync(48_000, next, 2_000_000))
+        assertFalse(clock.updateAudioSync(96_000, before, 2_010_000))
+        assertFalse(clock.updateAudioSync(96_000, next, 2_020_000))
+        assertEquals(first + 1_125_000, clock.audioPresentationTimeUs(54_000, 48_000, 2_125_000))
+        assertTrue(clock.updateAudioSync(0, before, 6_000_000))
+    }
+
+    @Test fun anIsolatedBadVideoTimestampRejoinsTheOriginalAudioMapping() {
+        val clock = SessionClock()
+        clock.updateAudioSync(0, bootEpoch, 1_000_000)
+        val mirrorEpoch = bootEpoch - SessionClock.NTP_EPOCH_OFFSET
+        clock.videoPresentationTimeUs(mirrorEpoch, 1_000_000)
+        clock.videoPresentationTimeUs(after(mirrorEpoch, 30_000_000), 1_020_000)
+        val audio = clock.audioPresentationTimeUs(6000, 48_000, 1_125_000)
+        assertEquals(audio, clock.videoPresentationTimeUs(after(mirrorEpoch, 125_000), 1_175_000))
+    }
+
+    @Test fun videoOnlyTeardownDropsItsFutureDeadlineAndPreservesActiveAudio() {
+        val clock = SessionClock()
+        clock.updateAudioSync(0, bootEpoch, 1_000_000)
+        val first = clock.audioPresentationTimeUs(0, 48_000, 1_000_000)
+        val mirrorEpoch = bootEpoch - SessionClock.NTP_EPOCH_OFFSET
+        clock.videoPresentationTimeUs(after(mirrorEpoch, 125_000), 1_000_000)
+        clock.resetVideo()
+        val next = clock.audioPresentationTimeUs(3000, 48_000, 1_062_500)
+        assertEquals(first + 62_500, next)
+        assertEquals(next, clock.videoPresentationTimeUs(after(mirrorEpoch, 62_500), 1_062_500))
+        clock.resetVideo()
+        clock.resetAudio()
+        assertNull(clock.remoteNtpToLocalUs(bootEpoch))
+        assertEquals(2_120_000L, clock.videoPresentationTimeUs(mirrorEpoch, 2_000_000))
     }
 }

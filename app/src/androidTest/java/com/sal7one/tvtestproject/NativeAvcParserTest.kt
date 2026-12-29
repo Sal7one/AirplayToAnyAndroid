@@ -32,6 +32,32 @@ class NativeAvcParserTest {
         parity(byteArrayOf(1), 3)
     }
 
+    @Test fun sparsePrefixConversionPreservesSourceAndBoundariesOnLargeSlices() {
+        val nal = ByteArray(256 * 1024) { 0x55 }.apply {
+            this[0] = 0x65
+            this[1] = 0xb8.toByte()
+            for (i in 2 until 44 step 3) {
+                this[i] = 0
+                this[i + 1] = 0
+                this[i + 2] = 3
+            }
+            this[44] = 1
+        }
+        val frame = packet(listOf(byteArrayOf(9, -16), nal, byteArrayOf(0x65, 0xb8.toByte())), 4)
+        val saved = frame.copyOf()
+        parity(frame, 4)
+        val output = NativeAvcParser.parse(frame, 4)
+        assertArrayEquals(saved, frame)
+        frame.fill(0)
+        assertArrayEquals(H264Config.toAnnexB(saved, 4), output.annexB)
+        for (n in 1..4) {
+            val broken = saved + ByteArray(n)
+            val before = broken.copyOf()
+            assertThrows(IllegalArgumentException::class.java) { NativeAvcParser.parse(broken, 4) }
+            assertArrayEquals(before, broken)
+        }
+    }
+
     @Test fun deterministicMutationsMatchTheReferenceWithoutChangingSource() {
         val random = Random(0x415643)
         repeat(3000) {

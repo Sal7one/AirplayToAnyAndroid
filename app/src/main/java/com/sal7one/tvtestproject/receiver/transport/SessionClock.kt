@@ -12,32 +12,41 @@ class SessionClock(
     private val monotonicNanos: () -> Long = System::nanoTime,
     private val wallMillis: () -> Long = System::currentTimeMillis,
 ) {
-    private data class TimingSample(val remote: Long, val localUs: Long, val delayUs: Long)
+    private data class TimingSample(val remote: Long, val localUs: Long, val delayUs: Long) {
+        fun localTimeUs(timestamp: Long): Long = localUs + ntpDifferenceUs(timestamp, remote)
+
+        fun agreesWith(other: TimingSample): Boolean {
+            // Each midpoint estimate can be off by half its round trip on asymmetric paths.
+            val toleranceUs = (delayUs + other.delayUs) / 2 + TIMING_JITTER_US
+            return kotlin.math.abs(localTimeUs(other.remote) - other.localUs) <= toleranceUs
+        }
+    }
     private class PresentationTimeline {
         var adjustmentUs = 0L
-        var lastUs: Long? = null
+        var lastUs = Long.MIN_VALUE
 
         fun reset() {
             adjustmentUs = 0
-            lastUs = null
+            lastUs = Long.MIN_VALUE
         }
     }
     private val samples = ArrayDeque<TimingSample>()
     private var wallOriginUs = wallMillis() * 1000L
     private var monoOriginUs = nowUs()
     private var timingAnchor: TimingSample? = null
+    private var pendingStep: TimingSample? = null
+    private var lastTimingSendUs = Long.MIN_VALUE
     private var arrivalAnchor: TimingSample? = null
     private var presentationOffsetUs: Long? = null
-    private var audioRtp: Long? = null
-    private var audioNtp: Long? = null
+    private var audioRtp = -1L
+    private var audioSamples = 0L
+    private var audioNtp = 0L
     private var audioArrivalUs = 0L
-    private var fallbackRtp: Long? = null
-    private var fallbackLocalUs = 0L
     private val audioTimeline = PresentationTimeline()
     private val videoTimeline = PresentationTimeline()
 
     init {
-        require(playoutDelayUs in 100_000L..150_000L)
+        require(playoutDelayUs in 70_000L..150_000L)
     }
 
     fun nowUs(): Long = monotonicNanos() / 1000L
@@ -58,20 +67,40 @@ class SessionClock(
         val elapsedUs = localReceiveUs - localSendUs
         val remoteProcessingUs = ntpDifferenceUs(remoteTransmitNtp, remoteReceiveNtp)
         val delayUs = elapsedUs - remoteProcessingUs
-        if (elapsedUs !in 0L..1_000_000L || remoteProcessingUs < 0L ||
+        if (localSendUs <= lastTimingSendUs || elapsedUs !in 0L..1_000_000L || remoteProcessingUs < 0L ||
             delayUs !in -1_000L..500_000L || remoteTransmitNtp == 0L || remoteReceiveNtp == 0L
         ) return false
         val sample = TimingSample(remoteTransmitNtp, localReceiveUs - delayUs.coerceAtLeast(0L) / 2L,
             delayUs.coerceAtLeast(0L))
+        lastTimingSendUs = localSendUs
+        val previous = timingAnchor
+        if (previous != null && !previous.agreesWith(sample)) {
+            // A single bad low-RTT reply would win the entire eight-sample window.
+            // Require two independent exchanges before following a sender clock step.
+            if (pendingStep?.agreesWith(sample) != true) {
+                pendingStep = sample
+                return false
+            }
+            samples.clear()
+            timingAnchor = null
+        } else if (previous == null) {
+            // A late first NTP reply changes the mapping from sender time to local
+            // time. Keep the deadlines we already established from packet arrival.
+            val arrival = arrivalAnchor
+            if (arrival != null) presentationOffsetUs = presentationOffsetUs?.let {
+                it + arrival.localTimeUs(sample.remote) - sample.localUs
+            }
+        }
+        pendingStep = null
         samples.addLast(sample)
         if (samples.size > 8) samples.removeFirst()
-        val best = samples.minBy { it.delayUs }
-        val previous = timingAnchor
-        val adjusted = if (previous == null) best.localUs else {
-            val predicted = previous.localUs + ntpDifferenceUs(best.remote, previous.remote)
+        // Favor the newest reply at equal delay so clock drift is observed promptly.
+        val best = samples.reduce { a, b -> if (b.delayUs <= a.delayUs) b else a }
+        val adjusted = timingAnchor?.let {
+            val predicted = it.localTimeUs(best.remote)
             // UxPlay's 0.05 clock filter; avoid replacing a good sample with network jitter.
             predicted + (best.localUs - predicted) / 20L
-        }
+        } ?: best.localUs
         timingAnchor = best.copy(localUs = adjusted)
         return true
     }
@@ -81,14 +110,20 @@ class SessionClock(
     fun remoteNtpToLocalUs(timestamp: Long, addEpochOffset: Boolean = false): Long? {
         val anchor = timingAnchor ?: arrivalAnchor ?: return null
         val raw = if (addEpochOffset) timestamp + NTP_EPOCH_OFFSET else timestamp
-        return anchor.localUs + ntpDifferenceUs(raw, anchor.remote)
+        return anchor.localTimeUs(raw)
     }
 
     /** Type 0x54 control packet's sync RTP (offset 4), not its next RTP (offset 16). */
     @Synchronized
     fun updateAudioSync(rtpTimestamp: Long, remoteNtp: Long, receivedAtUs: Long = nowUs()): Boolean {
         if (remoteNtp == 0L) return false
+        // Ignore reordered or duplicate UDP syncs, but allow a sender clock restart
+        // after several missed syncs. Subtraction is modular across the NTP era wrap.
+        if (audioNtp != 0L && remoteNtp - audioNtp <= 0L &&
+            receivedAtUs - audioArrivalUs < SYNC_EXPIRY_US
+        ) return false
         audioRtp = rtpTimestamp and 0xffff_ffffL
+        audioSamples = 0L
         audioNtp = remoteNtp
         audioArrivalUs = receivedAtUs
         // An authoritative RTP/NTP pair rejoins the common mapping after an RTP-only jump.
@@ -107,19 +142,24 @@ class SessionClock(
     ): Long {
         require(sampleRate in 1..384_000)
         val rtp = rtpTimestamp and 0xffff_ffffL
-        val syncRtp = audioRtp
-        val syncNtp = audioNtp
-        val sourceUs = if (syncRtp != null && syncNtp != null) {
-            (remoteNtpToLocalUs(syncNtp) ?: audioArrivalUs) +
-                rtpDifference(rtp, syncRtp) * 1_000_000L / sampleRate
+        if (audioRtp < 0L) {
+            audioArrivalUs = receivedAtUs
         } else {
-            if (fallbackRtp == null) {
-                fallbackRtp = rtp
-                fallbackLocalUs = receivedAtUs
-            }
-            fallbackLocalUs + rtpDifference(rtp, fallbackRtp!!) * 1_000_000L / sampleRate
+            // Extend consecutive 32-bit stamps. A delta from a fixed sync point
+            // changes sign after 2^31 samples (12.4 h at 48 kHz) without fresh sync.
+            audioSamples += rtpDifference(rtp, audioRtp)
         }
-        return boundedPresentation(sourceUs, receivedAtUs, audioTimeline)
+        audioRtp = rtp
+        val originUs = if (audioNtp == 0L) {
+            audioArrivalUs
+        } else {
+            (timingAnchor ?: arrivalAnchor)?.localTimeUs(audioNtp) ?: audioArrivalUs
+        }
+        // Convert total samples, never rounded packet durations. Split whole seconds
+        // before multiplying so even years of continuous playback cannot overflow.
+        val elapsedUs = audioSamples / sampleRate * 1_000_000L +
+            audioSamples % sampleRate * 1_000_000L / sampleRate
+        return boundedPresentation(originUs + elapsedUs, receivedAtUs, audioTimeline)
     }
 
     /** Mirroring headers must be read little-endian before calling this method. */
@@ -129,21 +169,32 @@ class SessionClock(
         if (timingAnchor == null && arrivalAnchor == null) {
             arrivalAnchor = TimingSample(raw, receivedAtUs, 0L)
         }
-        val sourceUs = remoteNtpToLocalUs(raw) ?: receivedAtUs
+        val sourceUs = (timingAnchor ?: arrivalAnchor)?.localTimeUs(raw) ?: receivedAtUs
         return boundedPresentation(sourceUs, receivedAtUs, videoTimeline)
     }
 
     private fun boundedPresentation(sourceUs: Long, receivedAtUs: Long, timeline: PresentationTimeline): Long {
-        val offset = presentationOffsetUs ?: (receivedAtUs + playoutDelayUs - sourceUs).also {
-            presentationOffsetUs = it
+        // Until a sync pair arrives, RTP is relative to local arrival. Applying a
+        // sender-clock correction here would inject a gap in otherwise steady audio.
+        val offset = if (timeline === audioTimeline && audioNtp == 0L) {
+            playoutDelayUs
+        } else {
+            presentationOffsetUs ?: (receivedAtUs + playoutDelayUs - sourceUs).also {
+                presentationOffsetUs = it
+            }
         }
         val minimumUs = receivedAtUs - MAX_LATE_PRESENTATION_US
         // A burst adds sample time to the playout delay. This matches AudioPipeline's
         // 160 ms PCM/ingress budget, not its much looser one-second admission guard.
         val maximumUs = receivedAtUs + playoutDelayUs + MAX_PRESENTATION_BURST_US
-        val previousUs = timeline.lastUs
-        val monotonicFloorUs = previousUs?.plus(1L) ?: minimumUs
-        var candidate = sourceUs + offset + timeline.adjustmentUs
+        val monotonicFloorUs = timeline.lastUs + 1L
+        val commonUs = sourceUs + offset
+        var candidate = commonUs + timeline.adjustmentUs
+        if (candidate !in minimumUs..maximumUs && commonUs in minimumUs..maximumUs) {
+            // The sender returned to its original epoch after a bad packet.
+            timeline.adjustmentUs = 0L
+            candidate = commonUs
+        }
         if (candidate !in minimumUs..maximumUs) {
             // Isolate a sender timestamp discontinuity to its stream. Moving the shared
             // origin here makes interleaved good A/V timestamps repeatedly rebase each other.
@@ -161,17 +212,33 @@ class SessionClock(
     /** RTSP FLUSH resets the audio timeline without discarding timing/video synchronization. */
     @Synchronized
     fun resetAudio() {
-        audioRtp = null
-        audioNtp = null
-        fallbackRtp = null
+        audioRtp = -1L
+        audioSamples = 0L
+        audioNtp = 0L
         audioTimeline.reset()
-        if (videoTimeline.lastUs == null) presentationOffsetUs = null
+        resetOriginIfIdle()
+    }
+
+    /** A video-only TEARDOWN can be followed by another SETUP on this connection. */
+    @Synchronized
+    fun resetVideo() {
+        videoTimeline.reset()
+        resetOriginIfIdle()
+    }
+
+    private fun resetOriginIfIdle() {
+        if (audioTimeline.lastUs == Long.MIN_VALUE && videoTimeline.lastUs == Long.MIN_VALUE) {
+            presentationOffsetUs = null
+            if (audioNtp == 0L) arrivalAnchor = null
+        }
     }
 
     @Synchronized
     fun reset() {
         samples.clear()
         timingAnchor = null
+        pendingStep = null
+        lastTimingSendUs = Long.MIN_VALUE
         arrivalAnchor = null
         presentationOffsetUs = null
         videoTimeline.reset()
@@ -181,6 +248,8 @@ class SessionClock(
     }
 
     companion object {
+        private const val TIMING_JITTER_US = 20_000L
+        private const val SYNC_EXPIRY_US = 3_000_000L
         private const val MAX_PRESENTATION_BURST_US = 160_000L
         private const val MAX_LATE_PRESENTATION_US = 30_000L
         const val NTP_SECONDS_1900_TO_1970 = 2_208_988_800L

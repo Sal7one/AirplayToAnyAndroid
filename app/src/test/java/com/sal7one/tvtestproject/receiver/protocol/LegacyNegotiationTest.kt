@@ -5,6 +5,19 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class LegacyNegotiationTest {
+    @Test fun teardownValidatesAllEntriesBeforeClosingAnyStream() {
+        val video = mapOf("type" to 110L)
+        val audio = mapOf("type" to 96L)
+        assertTrue(LegacyNegotiation.teardownStreams(emptyMap()).isEmpty())
+        assertTrue(LegacyNegotiation.teardownStreams(mapOf("streams" to emptyList<Any>())).isEmpty())
+        assertEquals(listOf(audio, video), LegacyNegotiation.teardownStreams(mapOf("streams" to listOf(audio, video))))
+        for (bad in listOf(null, "96", listOf(audio, null), listOf(video, video), listOf(audio, mapOf("type" to 111L)))) {
+            assertThrows(IllegalArgumentException::class.java) {
+                LegacyNegotiation.teardownStreams(mapOf("streams" to bad))
+            }
+        }
+    }
+
     @Test fun timingSetupDoesNotInventStreams() {
         assertTrue(LegacyNegotiation.streams(mapOf("ekey" to ByteArray(72), "eiv" to ByteArray(16))).isEmpty())
     }

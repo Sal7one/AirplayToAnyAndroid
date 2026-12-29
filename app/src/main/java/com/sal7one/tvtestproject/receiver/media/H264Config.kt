@@ -5,7 +5,7 @@ import com.sal7one.tvtestproject.receiver.VideoConfig
 /** Pure AVC parsing. NAL arrays contain raw NALs, without start codes or length prefixes. */
 object H264Config {
     const val MAX_ACCESS_UNIT_BYTES = 8 * 1024 * 1024
-    private const val MAX_CONFIG_BYTES = 1024 * 1024
+    internal const val MAX_CONFIG_BYTES = 1024 * 1024
     private const val MAX_NALS_PER_ACCESS_UNIT = 4096
     private val extendedProfiles = setOf(100, 110, 122, 244, 44, 83, 86, 118, 128, 138, 139, 134, 135, 144)
 
@@ -159,9 +159,13 @@ object H264Config {
     internal fun parseAccessUnit(payload: ByteArray, nalLengthSize: Int): AccessUnit {
         checkLengthSize(nalLengthSize)
         require(payload.size in 1..MAX_ACCESS_UNIT_BYTES) { "Invalid AVC access-unit size" }
-        val ranges = ArrayList<IntRange>()
-        val sps = ArrayList<ByteArray>()
-        val pps = ArrayList<ByteArray>()
+        // Four-byte prefixes only need rewriting. Shorter prefixes require a
+        // validated expansion size before we can allocate the output.
+        val output = if (nalLengthSize == 4) payload.copyOf() else null
+        val ranges = if (output == null) ArrayList<IntRange>() else null
+        var count = 0
+        var sps: ArrayList<ByteArray>? = null
+        var pps: ArrayList<ByteArray>? = null
         var pos = 0
         var outputSize = 0L
         var idr = false
@@ -169,7 +173,7 @@ object H264Config {
         var activePpsId: Int? = null
         var hasFirstSlice = false
         while (pos < payload.size) {
-            require(ranges.size < MAX_NALS_PER_ACCESS_UNIT) { "Too many NALs in access unit" }
+            require(++count <= MAX_NALS_PER_ACCESS_UNIT) { "Too many NALs in access unit" }
             require(payload.size - pos >= nalLengthSize) { "Truncated AVC NAL length" }
             var size = 0L
             repeat(nalLengthSize) { size = (size shl 8) or (payload[pos++].toLong() and 0xff) }
@@ -186,27 +190,41 @@ object H264Config {
                     activePpsId = ppsId
                     if (type == 5) idr = true else nonIdr = true
                 }
-                7 -> sps.add(payload.copyOfRange(pos, pos + length))
-                8 -> pps.add(payload.copyOfRange(pos, pos + length))
+                7 -> {
+                    if (sps == null) sps = ArrayList()
+                    sps.add(payload.copyOfRange(pos, pos + length))
+                }
+                8 -> {
+                    if (pps == null) pps = ArrayList()
+                    pps.add(payload.copyOfRange(pos, pos + length))
+                }
                 6, 9, 10, 11, 12 -> Unit
                 else -> throw IllegalArgumentException("Unsupported AVC NAL type $type")
             }
-            ranges.add(pos until pos + length)
+            if (output != null) {
+                output[pos - 4] = 0
+                output[pos - 3] = 0
+                output[pos - 2] = 0
+                output[pos - 1] = 1
+            } else {
+                ranges!!.add(pos until pos + length)
+            }
             pos += length
             outputSize += 4L + length
             require(outputSize <= MAX_ACCESS_UNIT_BYTES) { "Annex-B access unit exceeds limit" }
         }
         require(!(idr && nonIdr)) { "Mixed IDR and non-IDR slices in one access unit" }
         require(!(idr || nonIdr) || hasFirstSlice) { "Incomplete access unit: missing first picture slice" }
-        val output = ByteArray(outputSize.toInt())
-        var offset = 0
-        for (range in ranges) {
-            output[offset + 3] = 1
-            offset += 4
-            payload.copyInto(output, offset, range.first, range.last + 1)
-            offset += range.last - range.first + 1
+        val annexB = output ?: ByteArray(outputSize.toInt()).also { expanded ->
+            var offset = 0
+            for (range in ranges!!) {
+                expanded[offset + 3] = 1
+                offset += 4
+                payload.copyInto(expanded, offset, range.first, range.last + 1)
+                offset += range.last - range.first + 1
+            }
         }
-        return AccessUnit(output, idr, idr || nonIdr, sps, pps, activePpsId, payload, nalLengthSize)
+        return AccessUnit(annexB, idr, idr || nonIdr, sps.orEmpty(), pps.orEmpty(), activePpsId, payload, nalLengthSize)
     }
 
     internal fun ppsIds(nal: ByteArray): Pair<Int, Int> {
@@ -277,7 +295,7 @@ object H264Config {
             output[size++] = nal[i]
             zeros = if (value == 0) zeros + 1 else 0
         }
-        return output.copyOf(size)
+        return if (size == output.size) output else output.copyOf(size)
     }
 
     private fun skipScalingList(bits: BitReader, size: Int) {

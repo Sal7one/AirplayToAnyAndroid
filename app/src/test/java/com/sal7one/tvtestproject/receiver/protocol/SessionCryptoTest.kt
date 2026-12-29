@@ -19,10 +19,16 @@ class SessionCryptoTest {
         val cipher = protocolHex("7649abac8119b246cee98e9b12e9197d 5086cb9b507219ee95db113a917678b2 73bed6b8e3c1743b7116e69e22229516 3ff1caa1681fac09120eca307586e1a7")
         val tail = byteArrayOf(1, 2, 3)
         SessionCrypto(key, iv).use {
+            // Alternate full packets and short retransmits. Returned storage is sink-owned.
+            val packet = it.decryptAudioPacket(cipher)
+            assertArrayEquals(plain, packet)
+            packet.fill(0)
+            assertArrayEquals(plain.copyOf(16), it.decryptAudioPacket(cipher.copyOf(16)))
             assertArrayEquals(plain + tail, it.decryptAudioPacket(cipher + tail))
             assertArrayEquals(plain + tail, it.decryptAudioPacket(cipher + tail))
             assertArrayEquals(tail, it.decryptAudioPacket(tail))
             assertArrayEquals(ByteArray(0), it.decryptAudioPacket(ByteArray(0)))
+            assertArrayEquals(plain, it.decryptAudioPacket(cipher))
         }
     }
 

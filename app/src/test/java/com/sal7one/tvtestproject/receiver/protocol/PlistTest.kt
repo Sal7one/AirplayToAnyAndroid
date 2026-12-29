@@ -9,6 +9,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class PlistTest {
+    @Test fun unorderedOffsetTablesKeepReferenceIdsAndEnforceObjectBoundaries() {
+        val encoded = binary(listOf(byteArrayOf(0xd1.toByte(), 2, 1), byteArrayOf(0x51, 0x6b), byteArrayOf(9)))
+        // Swap key and value entries in the offset table, preserving the physical layout.
+        val table = encoded.size - 32 - 3
+        val key = encoded[table + 1]
+        encoded[table + 1] = encoded[table + 2]
+        encoded[table + 2] = key
+        assertEquals(mapOf("k" to true), Plist.decode(encoded))
+
+        val overlap = encoded.copyOf().also { it[key.toInt()] = 0x52 }
+        assertThrows(Plist.PlistException::class.java) { Plist.decode(overlap) }
+        val duplicate = encoded.copyOf().also { it[table + 1] = key }
+        assertThrows(Plist.PlistException::class.java) { Plist.decode(duplicate) }
+    }
+
     @Test fun decodesIndependentPythonPlistIncludingUnsigned128Encoding() {
         // CPython plistlib.dumps(..., fmt=FMT_BINARY), not produced by our serializer.
         val fixture = "YnBsaXN0MDDTAQIDBAoLV3N0cmVhbXNUbmFtZVRkYXRhoQXSBgcICVR0eXBlXxASc3RyZWFtQ29ubmVjdGlvbklEEG4UAAAAAAAAAAD//////////2QAVABWACADu0MAAf8IDxccISMoLUJEVV4AAAAAAAABAQAAAAAAAAAMAAAAAAAAAAAAAAAAAAAAYg=="
@@ -105,7 +120,9 @@ class PlistTest {
         assertThrows(Plist.PlistException::class.java) { Plist.encodeXml(source, Plist.Limits(maxDepth = 3)) }
     }
 
-    @Test fun rejectsInvalidUtf8AndUtf16() {
+    @Test fun rejectsInvalidAsciiUtf8AndUtf16() {
+        val invalidAscii = binary(listOf(byteArrayOf(0xd1.toByte(), 1, 2), byteArrayOf(0x51, -1), byteArrayOf(9)))
+        assertThrows(Plist.PlistException::class.java) { Plist.decode(invalidAscii) }
         assertThrows(Plist.PlistException::class.java) { Plist.decode(byteArrayOf(0xc0.toByte(), 0xaf.toByte())) }
         val invalid = binary(listOf(byteArrayOf(0xd1.toByte(), 1, 2), byteArrayOf(0x51, 0x6b), byteArrayOf(0x61, 0xd8.toByte(), 0)))
         assertThrows(Plist.PlistException::class.java) { Plist.decode(invalid) }

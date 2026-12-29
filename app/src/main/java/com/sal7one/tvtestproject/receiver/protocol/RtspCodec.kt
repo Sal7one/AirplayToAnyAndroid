@@ -1,6 +1,5 @@
 package com.sal7one.tvtestproject.receiver.protocol
 
-import java.io.ByteArrayOutputStream
 import java.io.EOFException
 import java.io.IOException
 import java.io.InputStream
@@ -71,66 +70,69 @@ object RtspCodec {
     fun read(input: InputStream, limits: Limits = Limits()): RtspRequest? = readInternal(input, limits) { }
 
     private fun readInternal(input: InputStream, limits: Limits, setTimeout: (Int) -> Unit): RtspRequest? {
-        setTimeout(limits.idleTimeoutMillis)
+        var timeoutMillis = limits.idleTimeoutMillis
+        setTimeout(timeoutMillis)
         val firstByte = input.read()
         if (firstByte == -1) return null
         val deadline = System.nanoTime() + limits.requestTimeoutMillis * 1_000_000
-        var firstPending = true
         var headerBytes = 0
-        fun checkTime() {
-            if (System.nanoTime() - deadline >= 0) throw SocketTimeoutException("Request deadline exceeded")
+        fun remainingNanos(): Long {
+            val remaining = deadline - System.nanoTime()
+            if (remaining <= 0) throw SocketTimeoutException("Request deadline exceeded")
+            return remaining
         }
         fun beforeRead() {
-            checkTime()
-            val remainingMillis = ((deadline - System.nanoTime() + 999_999) / 1_000_000).coerceAtLeast(1)
-            setTimeout(minOf(limits.readTimeoutMillis.toLong(), remainingMillis).toInt())
+            val remainingMillis = (remainingNanos() + 999_999) / 1_000_000
+            val nextTimeout = minOf(limits.readTimeoutMillis.toLong(), remainingMillis).toInt()
+            // SO_TIMEOUT persists across reads. Avoid resetting the socket option for
+            // every byte already buffered, but still tighten it as the deadline nears.
+            if (timeoutMillis != nextTimeout) {
+                setTimeout(nextTimeout)
+                timeoutMillis = nextTimeout
+            }
         }
         fun byte(): Int {
-            val result = if (firstPending) {
-                firstPending = false
-                firstByte
-            } else {
-                beforeRead()
-                input.read()
-            }
-            checkTime()
             if (++headerBytes > limits.maxHeaderBytes) throw ProtocolException("Request headers too large")
-            return result
+            if (headerBytes == 1) return firstByte
+            beforeRead()
+            return input.read()
         }
-        fun line(allowEof: Boolean = false): String? {
-            val bytes = ByteArrayOutputStream()
+        val text = StringBuilder()
+        fun line(): String {
+            text.setLength(0)
             while (true) {
                 val next = byte()
-                if (next == -1) {
-                    if (allowEof && bytes.size() == 0) return null
-                    throw EOFException("Truncated request headers")
-                }
+                if (next == -1) throw EOFException("Truncated request headers")
                 if (next == 13) {
                     if (byte() != 10) throw ProtocolException("Expected CRLF")
-                    return bytes.toString("ISO-8859-1")
+                    // The final LF may itself have blocked. Other bytes are checked
+                    // by beforeRead() immediately before the following byte.
+                    remainingNanos()
+                    return text.toString()
                 }
                 if (next == 10 || next == 0 || next < 32 && next != 9 || next == 127) {
                     throw ProtocolException("Invalid request header byte")
                 }
-                if (bytes.size() >= limits.maxLineBytes) throw ProtocolException("Request line too large")
-                bytes.write(next)
+                if (text.length >= limits.maxLineBytes) throw ProtocolException("Request line too large")
+                text.append(next.toChar()) // ISO-8859-1 maps each byte to one character.
             }
         }
 
-        val requestLine = line(allowEof = true) ?: return null
-        val parts = requestLine.split(' ')
+        val parts = line().split(' ', limit = 3)
         if (parts.size != 3 || !token(parts[0]) || parts[1].isEmpty() ||
             parts[1].any { it.code <= 32 || it.code >= 127 } || parts[2] !in versions) {
             throw ProtocolException("Invalid request line")
         }
         val headers = linkedMapOf<String, String>()
         while (true) {
-            val current = checkNotNull(line())
+            val current = line()
             if (current.isEmpty()) break
             if (headers.size >= limits.maxHeaders) throw ProtocolException("Too many request headers")
             val colon = current.indexOf(':')
-            if (colon <= 0 || !token(current.substring(0, colon))) throw ProtocolException("Invalid request header")
-            val name = current.substring(0, colon).lowercase(Locale.ROOT)
+            if (colon <= 0) throw ProtocolException("Invalid request header")
+            val rawName = current.substring(0, colon)
+            if (!token(rawName)) throw ProtocolException("Invalid request header")
+            val name = rawName.lowercase(Locale.ROOT)
             val value = current.substring(colon + 1).trim(' ', '\t')
             if (headers.put(name, value) != null) throw ProtocolException("Duplicate request header")
         }
@@ -148,7 +150,7 @@ object RtspCodec {
         while (offset < body.size) {
             beforeRead()
             val count = input.read(body, offset, body.size - offset)
-            checkTime()
+            remainingNanos()
             if (count < 0) throw EOFException("Truncated request body")
             if (count == 0) throw IOException("Input stream made no progress")
             offset += count

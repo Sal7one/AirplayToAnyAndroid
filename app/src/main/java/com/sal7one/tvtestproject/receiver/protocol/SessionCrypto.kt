@@ -24,6 +24,7 @@ class SessionCrypto(
 ) : AutoCloseable {
     private val audioKey = deriveAudioKey(fairPlayKey, verifiedSharedSecret)
     private val iv = audioIv.copyOf().also { require(it.size == 16) { "Audio IV must be 16 bytes" } }
+    private var audioCipher: Cipher? = null
     private var closed = false
 
     @Synchronized
@@ -42,20 +43,28 @@ class SessionCrypto(
     @Synchronized
     fun decryptAudioPacket(payload: ByteArray): ByteArray {
         check(!closed) { "Session crypto is closed" }
-        val result = payload.copyOf()
         val encryptedLength = payload.size / 16 * 16
-        if (encryptedLength != 0) {
-            val cipher = aesCipher("AES/CBC/NoPadding", Cipher.DECRYPT_MODE, audioKey, iv)
-            val clear = cipher.doFinal(payload, 0, encryptedLength)
-            clear.copyInto(result)
-            clear.fill(0)
+        if (encryptedLength == 0) return payload.copyOf()
+        // JCA doFinal resets CBC to its initialized IV. Keep that state local to
+        // this session and discard it on failure, when provider state is unspecified.
+        val cipher = audioCipher ?: aesCipher("AES/CBC/NoPadding", Cipher.DECRYPT_MODE, audioKey, iv)
+            .also { audioCipher = it }
+        try {
+            if (encryptedLength == payload.size) return cipher.doFinal(payload)
+            val result = ByteArray(payload.size)
+            check(cipher.doFinal(payload, 0, encryptedLength, result, 0) == encryptedLength)
+            payload.copyInto(result, encryptedLength, encryptedLength)
+            return result
+        } catch (error: Exception) {
+            audioCipher = null
+            throw error
         }
-        return result
     }
 
     @Synchronized
     override fun close() {
         closed = true
+        audioCipher = null
         audioKey.fill(0)
         iv.fill(0)
     }

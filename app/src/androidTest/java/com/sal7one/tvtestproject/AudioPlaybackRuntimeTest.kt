@@ -71,6 +71,8 @@ class AudioPlaybackRuntimeTest {
             AudioPipeline(context, { error.set(it) }).use { pipeline ->
                 assertTrue("Real AAC-LC decoder/AudioTrack configuration failed", pipeline.configure(
                     AudioConfig(AudioCodec.AAC_LC, SAMPLE_RATE, 2, 1024, byteArrayOf(0x12, 0x10))))
+                // An immediate RTSP FLUSH can arrive before MediaCodec consumes its configuration.
+                pipeline.flush()
                 pipeline.setVolume(-30f)
                 // Six 1024-sample packets reserve 139 ms, within the unchanged 160 ms budget.
                 stream(pipeline, packets.size, error, samplesPerPacket = 1024, initialBurst = 6,

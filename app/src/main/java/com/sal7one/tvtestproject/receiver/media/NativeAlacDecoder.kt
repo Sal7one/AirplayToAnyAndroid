@@ -19,6 +19,13 @@ class NativeAlacDecoder(sampleRate: Int, channels: Int, samplesPerFrame: Int) : 
         return nativeDecode(handle, frame)
     }
 
+    /** The worker owns exactly samplesPerFrame * 4 bytes. Short packets use only the returned prefix. */
+    @Synchronized
+    internal fun decodeInto(frame: ByteArray, output: ByteArray): Int {
+        check(handle != 0L) { "ALAC decoder is closed" }
+        return nativeDecodeInto(handle, frame, output)
+    }
+
     /** Recreates the predictor and entropy state without changing the negotiated format. */
     @Synchronized
     fun flush() {
@@ -35,6 +42,7 @@ class NativeAlacDecoder(sampleRate: Int, channels: Int, samplesPerFrame: Int) : 
 
     private external fun nativeCreate(sampleRate: Int, channels: Int, samplesPerFrame: Int): Long
     private external fun nativeDecode(handle: Long, frame: ByteArray): ByteArray
+    private external fun nativeDecodeInto(handle: Long, frame: ByteArray, output: ByteArray): Int
     private external fun nativeFlush(handle: Long)
     private external fun nativeClose(handle: Long)
 

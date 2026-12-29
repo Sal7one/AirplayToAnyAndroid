@@ -26,6 +26,8 @@ import com.sal7one.tvtestproject.receiver.transport.SessionClock
 import com.sal7one.tvtestproject.receiver.transport.TimingReceiver
 import java.io.File
 import java.io.BufferedInputStream
+import java.io.BufferedOutputStream
+import java.io.IOException
 import java.net.BindException
 import java.net.InetSocketAddress
 import java.net.ServerSocket
@@ -50,6 +52,10 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
     private lateinit var announcement: ReceiverAnnouncement
     @Volatile private var running = false
     @Volatile private var cleanupFailure: Exception? = null
+
+    internal val acceptingClients: Boolean get() = synchronized(lock) {
+        running && !disconnecting && cleanupFailure == null && listener?.isClosed == false
+    }
 
     fun start(): ReceiverAnnouncement = synchronized(lock) {
         if (running) return@synchronized announcement
@@ -80,6 +86,7 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
                 audioCodecs,
             )
             listener = socket
+            disconnecting = false
             running = true
             acceptThread = Thread({ acceptLoop(socket) }, "FossMirrorTV-RTSP").apply { isDaemon = true; start() }
             Log.i(TAG, "RTSP bound/listening port=${socket.localPort}")
@@ -122,7 +129,14 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
         try {
             while (running) {
                 val client = socket.accept()
-                client.tcpNoDelay = true
+                try {
+                    client.tcpNoDelay = true
+                    client.keepAlive = true
+                } catch (error: IOException) {
+                    // A client reset during accept must not take down the listener.
+                    runCatching { client.close() }
+                    continue
+                }
                 synchronized(lock) {
                     if (!running) client.close()
                     else if (disconnecting || connections.size >= 4 || connections.keys.any { it.peer != client.inetAddress }) {
@@ -155,7 +169,11 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
                 }
             }
         } catch (error: Exception) {
-            if (running) {
+            synchronized(lock) {
+                if (!running || listener !== socket) return
+                running = false
+                runCatching { socket.close() }
+                connections.keys.forEach { it.requestStop() }
                 Log.e(TAG, "RTSP accept failed", error)
                 report(ReceiverState.ERROR, "RTSP listener failed")
             }
@@ -227,7 +245,7 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
         private var mirror: MirrorReceiver? = null
         private var audioReceiver: AudioRtpReceiver? = null
         @Volatile private var video: VideoPipeline? = null
-        private var audio: AudioPipeline? = null
+        @Volatile private var audio: AudioPipeline? = null
         @Volatile private var outputSurface: Surface? = null
         @Volatile private var stop = false
         private var pairingRequested = false
@@ -241,6 +259,7 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
         fun requestStop() { stop = true; socket.close() }
 
         private fun mediaFailure(message: String) {
+            if (stop || !running) return
             Log.e(TAG, "session=$id media failed: $message")
             report(ReceiverState.ERROR, message, peer.hostAddress)
             requestStop()
@@ -253,12 +272,12 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
                 if (mediaOwner == null) report(ReceiverState.CONNECTED, "Mac connected", peer.hostAddress)
             }
             try {
-                socket.soTimeout = 0
                 val input = BufferedInputStream(socket.getInputStream(), 64 * 1024)
+                // RtspCodec flushes each response. Coalesce small headers and bodies on TCP_NODELAY.
+                val output = BufferedOutputStream(socket.getOutputStream())
                 while (running && !stop) {
-                    val req = RtspCodec.read(socket, input, RtspCodec.Limits(
-                        idleTimeoutMillis = if (crypto == null) 30_000 else 0,
-                    )) ?: break
+                    val limits = if (mirror == null && audioReceiver == null) SETUP_LIMITS else STREAM_LIMITS
+                    val req = RtspCodec.read(socket, input, limits) ?: break
                     log("RTSP request method=${req.method} path=${req.path.substringBefore('?').take(120)} CSeq=${req.header("cseq")} body=${req.body.size}")
                     val response = try {
                         if (req.version == "RTSP/1.0" && req.header("cseq") == null) {
@@ -280,7 +299,7 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
                         stop = true
                         failure(500, "Internal Server Error", "Receiver operation failed")
                     }
-                    RtspCodec.write(socket.getOutputStream(), response.copy(
+                    RtspCodec.write(output, response.copy(
                         version = req.version, cSeq = req.header("cseq"),
                         headers = response.headers + ("Server" to "FossMirrorTV/2"),
                     ))
@@ -359,8 +378,8 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
                 req.method == "SET_PARAMETER" -> setParameter(req)
                 req.method == "FLUSH" -> {
                     val seq = LegacyNegotiation.flushSequence(req.header("rtp-info"))
-                    audioReceiver?.flush(seq)
-                    audio?.flush()
+                    // Do not admit the next burst between resetting RTP and flushing AudioTrack.
+                    audioReceiver?.flush(seq) { audio?.flush() } ?: audio?.flush()
                     // Legacy FLUSH applies to RAOP audio, not the mirror TCP reference chain.
                     log("audio FLUSH nextSeq=$seq mirrorPreserved=${mirror != null}")
                     RtspResponse()
@@ -409,9 +428,11 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
                             val sink = VideoPipeline(::mediaFailure) {
                                 log("connection_first_video_ms=${(System.nanoTime() - connectedAtNs) / 1_000_000}")
                                 report(ReceiverState.STREAMING, "Mirroring", peer.hostAddress, video?.videoSize)
-                            }.also {
-                                video = it
-                                it.attachSurface(outputSurface)
+                            }.also { sink ->
+                                synchronized(lock) {
+                                    video = sink
+                                    sink.attachSurface(outputSurface)
+                                }
                             }
                             val receiver = MirrorReceiver(peer, secrets.createMirrorDecryptor(streamId), clock, sink, id,
                                 { log("video decoder accepted first frame") }, ::mediaFailure,
@@ -422,22 +443,32 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
                         }
                         96L -> {
                             if (audioReceiver != null) throw Failure(455, "Method Not Valid in This State", "Audio stream already active")
-                            val config = audioConfiguration(stream)
-                            val sink = AudioPipeline(context, ::mediaFailure).also { audio = it }
-                            if (!sink.configure(config)) throw Failure(415, "Unsupported Media Type", "Negotiated audio decoder unavailable")
+                            val config = LegacyNegotiation.audio(stream)
+                            val controlPort = if (stream.containsKey("controlPort")) {
+                                number(stream, "controlPort").also { require(it in 1..65535) { "Invalid audio controlPort" } }.toInt()
+                            } else null
+                            // Configure performs the definitive codec and output checks. Avoid probing
+                            // and creating a second decoder before every SETUP.
+                            lateinit var sink: AudioPipeline
+                            sink = AudioPipeline(context) { message ->
+                                // A Handler callback may outlive a failed SETUP or a partial TEARDOWN.
+                                if (audio === sink) mediaFailure(message)
+                            }
                             sink.setVolume(volumeDb)
+                            if (!sink.configure(config)) {
+                                sink.close()
+                                throw Failure(415, "Unsupported Media Type", "Negotiated audio decoder unavailable")
+                            }
+                            audio = sink
                             var logged = false
                             val receiver = AudioRtpReceiver(peer, config, clock, secrets::decryptAudioPacket, ::transportFailure) { frame, pts ->
-                                if (sink.enqueue(frame, pts) && !logged) {
+                                if (sink.enqueueOwned(frame, pts) && !logged) {
                                     logged = true
                                     log("first_audio_frame_queued codec=${config.codec} samples=${config.samplesPerFrame}")
                                 }
                             }
                             audioReceiver = receiver
-                            if (stream.containsKey("controlPort")) {
-                                number(stream, "controlPort").also { require(it in 1..65535) { "Invalid audio controlPort" } }
-                                    .toInt().let(receiver::setRemoteControlPort)
-                            }
+                            controlPort?.let(receiver::setRemoteControlPort)
                             receiver.start()
                             log("audio UDP bound dataPort=${receiver.dataPort} controlPort=${receiver.controlPort} codec=${config.codec}")
                             mapOf("type" to 96L, "dataPort" to receiver.dataPort.toLong(), "controlPort" to receiver.controlPort.toLong())
@@ -467,12 +498,6 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
             } catch (error: Exception) {
                 Log.w(TAG, "session=$id diagnostic IDR capture failed", error)
             }
-        }
-
-        private fun audioConfiguration(stream: Map<String, Any?>): AudioConfig {
-            val config = LegacyNegotiation.audio(stream)
-            if (!AudioPipeline.isSupported(config)) throw Failure(415, "Unsupported Media Type", "Audio format unavailable on this Android device")
-            return config
         }
 
         private fun transportFailure(error: Throwable) = mediaFailure("Media transport failed: ${error.javaClass.simpleName}")
@@ -506,15 +531,27 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
             if (req.body.isEmpty()) stop = true
             else {
                 val root = Plist.decode(req.body)
-                val streams = root["streams"] as? List<*> ?: emptyList<Any?>()
+                val streams = LegacyNegotiation.teardownStreams(root)
                 if (streams.isEmpty()) stop = true
                 else for (stream in streams) {
-                    val type = number(dictionary(stream), "type")
+                    val type = number(stream, "type")
                     log("TEARDOWN stream type=$type")
                     when (type) {
-                        110L -> { mirror?.close(); mirror = null; video?.close(); video = null }
-                        96L -> { audioReceiver?.close(); audioReceiver = null; audio?.close(); audio = null; clock.resetAudio() }
-                        else -> throw IllegalArgumentException("Unknown TEARDOWN stream")
+                        110L -> {
+                            mirror?.close()
+                            mirror = null
+                            video?.close()
+                            video = null
+                            clock.resetVideo()
+                        }
+                        96L -> {
+                            audioReceiver?.close()
+                            audioReceiver = null
+                            val sink = audio
+                            audio = null
+                            sink?.close()
+                            clock.resetAudio()
+                        }
                     }
                 }
             }
@@ -563,10 +600,11 @@ class AirPlayServer(context: Context, private val onStatus: (ReceiverStatus) -> 
     companion object {
         private const val TAG = "FossAirPlay"
         private const val CONTROL_PORT = 7000
+        private val SETUP_LIMITS = RtspCodec.Limits(idleTimeoutMillis = 30_000)
+        private val STREAM_LIMITS = RtspCodec.Limits()
         private fun plist(values: Map<String, Any?>) = RtspResponse(body = Plist.encode(values), contentType = Plist.CONTENT_TYPE)
         private fun number(values: Map<String, Any?>, key: String): Long =
             LegacyNegotiation.integer(values, key)
-        private fun dictionary(value: Any?): Map<String, Any?> = LegacyNegotiation.dictionary(value)
         private fun txtBytes(txt: Map<String, String>): ByteArray = txt.entries.sortedBy { it.key }.flatMap {
             val bytes = "${it.key}=${it.value}".toByteArray(Charsets.UTF_8)
             require(bytes.size <= 255)

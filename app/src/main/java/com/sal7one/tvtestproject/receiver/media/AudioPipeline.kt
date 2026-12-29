@@ -14,6 +14,7 @@ import android.media.MediaFormat
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.Process
 import android.util.Log
 import com.sal7one.tvtestproject.receiver.AudioCodec
 import com.sal7one.tvtestproject.receiver.AudioConfig
@@ -21,9 +22,7 @@ import com.sal7one.tvtestproject.receiver.AudioSink
 import java.nio.ByteBuffer
 import java.util.ArrayDeque
 import java.util.concurrent.CompletableFuture
-import java.util.concurrent.LinkedBlockingQueue
 import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
@@ -49,33 +48,32 @@ class AudioPipeline(
     private val mainHandler = Handler(Looper.getMainLooper())
     private val stateLock = Any()
     private val operationLock = Any()
-    private val commands = LinkedBlockingQueue<Command>(4)
-    private val incoming = ArrayDeque<InputFrame>()
-    private var incomingBytes = 0
-    private var incomingDurationUs = 0L
+    private val inbox = AudioWorkerInbox<Command>()
+    private val incoming = AudioInputQueue(MAX_QUEUED_FRAMES, MAX_QUEUE_BYTES, QUEUE_DURATION_US)
     private var ingressConfig: AudioConfig? = null
-    private var lastIngressPtsUs = Long.MIN_VALUE
-    @Volatile private var closed = false
+    private val closed: Boolean get() = inbox.closed
     @Volatile private var volume = 1f
 
-    // Everything below, except the atomic focus mailbox, belongs to the worker.
+    // Everything below belongs to the worker.
     private var config: AudioConfig? = null
     private var decoder: MediaCodec? = null
+    private var aacOutputStarted = false
+    private var pendingAacCsd = false
     private var alacDecoder: NativeAlacDecoder? = null
     private var decoderName: String? = null
     private var track: AudioTrack? = null
     private var focusRequest: AudioFocusRequest? = null
-    private var focusGeneration = 0L
     private var hasFocus = false
-    private val focusEvents = AtomicReference<FocusEvent?>()
     private var pcm: AudioPcmQueue? = null
     private val bufferInfo = MediaCodec.BufferInfo()
     private var appliedVolume = Float.NaN
     private var playing = false
     private var primingPtsUs: Long? = null
     private var writtenFrames = 0L
-    private var headWrap = 0L
-    private var lastHead = 0L
+    private var primeFrames = 0
+    private var trackAheadFrames = 0
+    private var lastPcmEndUs = Long.MIN_VALUE
+    private var lastTrackRecoveryUs = Long.MIN_VALUE
     private var lastHeadProgressUs = 0L
     private var emptyTrackSinceUs: Long? = null
     private val timestamp = AudioTimestamp()
@@ -113,35 +111,28 @@ class AudioPipeline(
         execute(Command.Configure(snapshot, CompletableFuture()))
     }
 
-    override fun enqueue(frame: ByteArray, ptsUs: Long): Boolean {
+    override fun enqueue(frame: ByteArray, ptsUs: Long): Boolean = enqueue(frame, ptsUs, owned = false)
+
+    /** RTP delivers an exclusive decrypted array. The caller must never reuse or mutate it. */
+    internal fun enqueueOwned(frame: ByteArray, ptsUs: Long): Boolean = enqueue(frame, ptsUs, owned = true)
+
+    private fun enqueue(frame: ByteArray, ptsUs: Long, owned: Boolean): Boolean {
         val nowUs = nowUs()
-        if (frame.isEmpty() || frame.size > MAX_ACCESS_UNIT_BYTES ||
+        if (frame.size > MAX_ACCESS_UNIT_BYTES ||
             ptsUs < nowUs - MAX_LATE_US || ptsUs > nowUs + MAX_FUTURE_US
         ) return false
-        return synchronized(stateLock) {
-            val current = ingressConfig ?: return@synchronized false
-            if (closed || ptsUs <= lastIngressPtsUs) return@synchronized false
-            val frameBytes = current.channels * 2
-            if (current.codec == AudioCodec.PCM && frame.size % frameBytes != 0) {
-                return@synchronized false
-            }
-            val samples = if (current.codec == AudioCodec.PCM) frame.size / frameBytes else current.samplesPerFrame
-            val durationUs = samples * 1_000_000L / current.sampleRate
-            if (durationUs > QUEUE_DURATION_US || incoming.size >= MAX_QUEUED_FRAMES ||
-                incomingBytes + frame.size > MAX_QUEUE_BYTES ||
-                incomingDurationUs + durationUs > QUEUE_DURATION_US
-            ) return@synchronized false
-            incoming.addLast(InputFrame(frame.copyOf(), ptsUs, durationUs))
-            incomingBytes += frame.size
-            incomingDurationUs += durationUs
-            lastIngressPtsUs = ptsUs
-            true
+        val accepted = synchronized(stateLock) {
+            val current = ingressConfig ?: return false
+            !closed && incoming.offer(current, frame, ptsUs, owned)
         }
+        if (accepted) inbox.wake()
+        return accepted
     }
 
     override fun setVolume(decibels: Float) {
         try {
             volume = AirPlayAudioVolume.linear(decibels)
+            inbox.wake()
         } catch (error: IllegalArgumentException) {
             Log.w(TAG, "Rejected NaN audio volume")
         }
@@ -156,11 +147,8 @@ class AudioPipeline(
     }
 
     override fun close() = synchronized(operationLock) {
-        if (!closed) {
-            closed = true
-            disableIngress()
-            execute(Command.Close(CompletableFuture()))
-        }
+        inbox.close()?.result?.complete(false)
+        disableIngress()
         if (worker !== Thread.currentThread()) {
             try { worker.join(OPERATION_TIMEOUT_MS) } catch (error: InterruptedException) {
                 Thread.currentThread().interrupt()
@@ -172,16 +160,14 @@ class AudioPipeline(
     }
 
     private fun execute(command: Command): Boolean {
-        if (!commands.offer(command)) {
-            reportError("Audio control queue is full")
-            return false
-        }
+        if (!inbox.submit(command)) return false
         return try {
             command.result.get(OPERATION_TIMEOUT_MS, TimeUnit.MILLISECONDS)
         } catch (error: Exception) {
+            inbox.cancel(command)
             synchronized(stateLock) {
                 command.result.cancel(false)
-                clearIncomingLocked()
+                incoming.clear()
                 ingressConfig = null
             }
             if (error is InterruptedException) Thread.currentThread().interrupt()
@@ -192,8 +178,17 @@ class AudioPipeline(
 
     private fun runWorker() {
         try {
-            while (true) {
-                val command = commands.poll(if (config == null) 500 else 2, TimeUnit.MILLISECONDS)
+            try {
+                Process.setThreadPriority(Process.THREAD_PRIORITY_AUDIO)
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Audio priority unavailable, using default scheduling", error)
+            }
+            while (!closed) {
+                val queue = pcm
+                val active = hasFocus && queue != null && (playing || writtenFrames > 0 ||
+                    queue.first != null || queue.needsDrain(nowUs() - MAX_LATE_US) ||
+                    synchronized(stateLock) { incoming.peekFirst() != null })
+                val command = inbox.await(active)
                 if (command != null) {
                     try {
                         when (command) {
@@ -208,11 +203,6 @@ class AudioPipeline(
                                 flushResources()
                                 publishConfiguration(command.result)
                             }
-                            is Command.Close -> {
-                                releaseResources()
-                                command.result.complete(true)
-                                return
-                            }
                         }
                     } catch (error: Exception) {
                         reportError("Audio ${command.javaClass.simpleName} failed", error)
@@ -220,12 +210,11 @@ class AudioPipeline(
                         command.result.complete(false)
                     }
                 }
-                val event = focusEvents.getAndSet(null)
-                if (event != null && event.generation == focusGeneration) handleFocus(event.change)
+                inbox.takeFocus()?.let(::handleFocus)
                 if (config == null || !hasFocus || closed) continue
                 try {
                     drainDecoder()
-                    feedInput()
+                    if (!pendingAacCsd || resubmitAacCsd()) feedInput()
                 } catch (error: Exception) {
                     reportError("Audio decoder failed (${decoderName ?: "PCM"})", error)
                     releaseResources()
@@ -244,9 +233,8 @@ class AudioPipeline(
         } catch (error: Exception) {
             reportError("Audio worker failed", error)
         } finally {
+            inbox.close()?.result?.complete(false)
             releaseResources()
-            synchronized(stateLock) { closed = true }
-            while (true) (commands.poll() ?: break).result.complete(false)
         }
     }
 
@@ -256,7 +244,6 @@ class AudioPipeline(
             false
         } else {
             ingressConfig = config
-            lastIngressPtsUs = Long.MIN_VALUE
             if (result.complete(true)) true else {
                 ingressConfig = null
                 false
@@ -265,7 +252,6 @@ class AudioPipeline(
     }
 
     private fun configureResources(current: AudioConfig) {
-        AudioSpecificConfig.validateFormat(current)
         require(current.samplesPerFrame * 1_000_000L / current.sampleRate <= QUEUE_DURATION_US) {
             "Negotiated audio packet exceeds queue latency budget"
         }
@@ -280,7 +266,11 @@ class AudioPipeline(
         when (current.codec) {
             AudioCodec.PCM -> Unit
             AudioCodec.ALAC -> {
-                alacDecoder = NativeAlacDecoder(current.sampleRate, current.channels, current.samplesPerFrame)
+                alacDecoder = try {
+                    NativeAlacDecoder(current.sampleRate, current.channels, current.samplesPerFrame)
+                } catch (error: LinkageError) {
+                    throw IllegalStateException("Native ALAC decoder unavailable", error)
+                }
                 decoderName = "Apple ALAC PCM16"
             }
             AudioCodec.AAC_LC, AudioCodec.AAC_ELD -> decoder = createDecoder(current)
@@ -293,6 +283,7 @@ class AudioPipeline(
         track!!.pause()
         track!!.flush()
         resetPlaybackClock()
+        publishDiagnostics()
         Log.i(TAG, "Configured ${current.codec} ${current.sampleRate}Hz ${current.channels}ch " +
             "${current.samplesPerFrame} samples/frame decoder=${decoderName ?: "PCM passthrough"}")
     }
@@ -332,21 +323,41 @@ class AudioPipeline(
             "AudioTrack minimum buffer exceeds latency budget"
         }
         val targetFrames = (current.sampleRate * TRACK_AHEAD_US / 1_000_000).toInt().coerceAtLeast(1)
-        val output = AudioTrack.Builder()
+        fun buildTrack(mode: Int) = AudioTrack.Builder()
             .setAudioAttributes(audioAttributes())
             .setAudioFormat(AudioFormat.Builder().setSampleRate(current.sampleRate)
                 .setChannelMask(channelMask).setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
             .setTransferMode(AudioTrack.MODE_STREAM)
-            .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+            .setPerformanceMode(mode)
             .setBufferSizeInBytes(max(minimum, targetFrames * frameBytes))
             .build()
+        val output = try {
+            buildTrack(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY)
+        } catch (error: UnsupportedOperationException) {
+            Log.w(TAG, "Low-latency AudioTrack unavailable, trying default output", error)
+            buildTrack(AudioTrack.PERFORMANCE_MODE_NONE)
+        }
         try {
             check(output.state == AudioTrack.STATE_INITIALIZED) { "AudioTrack is uninitialized" }
-            check(output.setBufferSizeInFrames(targetFrames) > 0) { "Cannot set AudioTrack buffer size" }
-            // API 31 allows avoiding a hardware-buffer-sized startup threshold.
-            if (Build.VERSION.SDK_INT >= 31) output.setStartThresholdInFrames(min(targetFrames, current.sampleRate / 100))
-            Log.i(TAG, "AudioTrack PCM16 ${current.sampleRate}Hz ${current.channels}ch " +
-                "bufferFrames=${output.bufferSizeInFrames}")
+            // Some TV drivers expose a fixed-size output or start threshold. The
+            // worker primes against actual hardware settings in either case.
+            try {
+                if (output.setBufferSizeInFrames(targetFrames) <= 0) Log.w(TAG, "AudioTrack buffer is fixed")
+            } catch (error: RuntimeException) {
+                Log.w(TAG, "Cannot tune AudioTrack buffer", error)
+            }
+            val actualFrames = output.bufferSizeInFrames
+            check(actualFrames > 0 && actualFrames * 1_000_000L / current.sampleRate <= MAX_TRACK_BUFFER_US) {
+                "AudioTrack output buffer outside latency budget"
+            }
+            if (Build.VERSION.SDK_INT >= 31) {
+                try {
+                    output.setStartThresholdInFrames(min(actualFrames, current.sampleRate / 100))
+                } catch (error: RuntimeException) {
+                    Log.w(TAG, "Using default AudioTrack start threshold", error)
+                }
+            }
+            Log.i(TAG, "AudioTrack PCM16 ${current.sampleRate}Hz ${current.channels}ch bufferFrames=$actualFrames")
             return output
         } catch (error: Exception) {
             output.release()
@@ -355,12 +366,12 @@ class AudioPipeline(
     }
 
     private fun requestFocus() {
-        val generation = ++focusGeneration
+        val generation = inbox.resetFocus()
         val request = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
             .setAudioAttributes(audioAttributes())
             .setAcceptsDelayedFocusGain(false)
             .setWillPauseWhenDucked(true)
-            .setOnAudioFocusChangeListener({ change -> focusEvents.set(FocusEvent(generation, change)) }, mainHandler)
+            .setOnAudioFocusChangeListener({ change -> inbox.offerFocus(generation, change) }, mainHandler)
             .build()
         focusRequest = request
         check(audioManager.requestAudioFocus(request) == AudioManager.AUDIOFOCUS_REQUEST_GRANTED) {
@@ -374,7 +385,8 @@ class AudioPipeline(
             when (change) {
                 AudioManager.AUDIOFOCUS_GAIN -> {
                     if (config != null && track != null) {
-                        flushResources()
+                        // If loss and gain coalesced, the worker has not flushed yet.
+                        if (hasFocus) flushResources()
                         hasFocus = true
                         synchronized(stateLock) { if (!closed) ingressConfig = config }
                     }
@@ -401,21 +413,33 @@ class AudioPipeline(
         val queue = pcm ?: return
         repeat(4) {
             val input = synchronized(stateLock) { incoming.peekFirst() } ?: return
-            if (input.ptsUs + input.durationUs < nowUs() - MAX_LATE_US) {
+            val nowUs = nowUs()
+            if (input.ptsUs + input.durationUs < nowUs - MAX_LATE_US) {
                 removeInput()
                 noteDrop("late input")
                 return@repeat
             }
-            if (input.ptsUs > nowUs() + QUEUE_DURATION_US) return
-            val samples = if (current.codec == AudioCodec.PCM) input.bytes.size / (current.channels * 2)
-                else current.samplesPerFrame
+            if (input.ptsUs > nowUs + QUEUE_DURATION_US) return
+            val samples = input.samples
+            // A decoder may silently discard damaged packets. Retire stale
+            // reservations on resumed input, preserving normal tail residency
+            // in diagnostics during a pause.
+            if (decoder != null) lateTrimmedFrames += queue.expirePendingBefore(nowUs - MAX_LATE_US)
             // Reserve decoded capacity before submitting input, not after output arrives.
             if (!queue.canReserve(samples)) return
             val codec = decoder
             if (current.codec == AudioCodec.ALAC) {
-                val decoded = checkNotNull(alacDecoder).decode(input.bytes)
+                val output = queue.writableOutput(samples, direct = false)
                 removeInput()
-                addPcm(ByteBuffer.wrap(decoded), input.ptsUs)
+                val bytes = try {
+                    checkNotNull(alacDecoder).decodeInto(input.bytes, output.array())
+                } catch (_: IllegalArgumentException) {
+                    // The native decoder resets its state on a malformed packet.
+                    noteDrop("invalid ALAC packet")
+                    return@repeat
+                }
+                output.limit(bytes)
+                addPcm(output, input.ptsUs)
             } else if (codec == null) {
                 removeInput()
                 addPcm(ByteBuffer.wrap(input.bytes), input.ptsUs)
@@ -426,7 +450,7 @@ class AudioPipeline(
                 check(buffer.capacity() >= input.bytes.size) { "AAC access unit exceeds decoder input capacity" }
                 buffer.clear()
                 buffer.put(input.bytes)
-                queue.reserve(samples)
+                queue.reserve(samples, input.ptsUs)
                 codec.queueInputBuffer(index, 0, input.bytes.size, input.ptsUs, 0)
                 removeInput()
             }
@@ -438,19 +462,21 @@ class AudioPipeline(
         repeat(8) {
             when (val index = codec.dequeueOutputBuffer(bufferInfo, 0)) {
                 MediaCodec.INFO_TRY_AGAIN_LATER -> return
-                MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> validateOutputFormat(codec.outputFormat)
+                MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                    validateOutputFormat(codec.outputFormat)
+                    aacOutputStarted = true
+                }
                 else -> if (index >= 0) {
                     try {
+                        aacOutputStarted = true
                         if (bufferInfo.size > 0 && bufferInfo.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG == 0) {
                             val buffer = checkNotNull(codec.getOutputBuffer(index)) { "Decoder returned null PCM buffer" }
                             check(bufferInfo.offset >= 0 && bufferInfo.size <= MAX_ACCESS_UNIT_BYTES &&
                                 bufferInfo.offset.toLong() + bufferInfo.size <= buffer.capacity()
                             ) { "Invalid decoded PCM buffer range" }
-                            buffer.position(bufferInfo.offset)
                             buffer.limit(bufferInfo.offset + bufferInfo.size)
-                            val copy = ByteBuffer.allocateDirect(bufferInfo.size)
-                            copy.put(buffer).flip()
-                            addPcm(copy, bufferInfo.presentationTimeUs)
+                            buffer.position(bufferInfo.offset)
+                            addPcm(buffer, bufferInfo.presentationTimeUs)
                         }
                         check(bufferInfo.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM == 0) {
                             "Unexpected AAC decoder end of stream"
@@ -479,7 +505,8 @@ class AudioPipeline(
         val current = checkNotNull(config)
         val queue = checkNotNull(pcm)
         check(buffer.remaining() % (current.channels * 2) == 0) { "Decoded PCM is not sample-frame aligned" }
-        if (decoder != null) queue.decoded(buffer.remaining() / (current.channels * 2))
+        val samples = buffer.remaining() / (current.channels * 2)
+        if (decoder != null) queue.decoded(samples, ptsUs)
         if (buffer.hasRemaining() && !loggedFirstPcm) {
             val sample = buffer.duplicate()
             var nonzero = 0
@@ -488,13 +515,17 @@ class AudioPipeline(
             loggedFirstPcm = true
         }
         if (!buffer.hasRemaining()) return
-        if (ptsUs < nowUs() - MAX_LATE_US || ptsUs > nowUs() + MAX_FUTURE_US) {
+        val nowUs = nowUs()
+        if (ptsUs < nowUs - MAX_LATE_US || ptsUs > nowUs + MAX_FUTURE_US) {
             noteDrop("out-of-window PCM")
             return
         }
         // A malformed/unexpected decoder output must not evict earlier audible PCM.
-        if (!queue.offer(buffer, ptsUs)) {
-            pcmOverflowFrames += buffer.remaining() / (current.channels * 2)
+        // MediaCodec owns its output until releaseOutputBuffer. Copy only
+        // admitted samples. ALAC and PCM already use worker-owned storage.
+        val accepted = if (decoder != null) queue.copyOutput(buffer, ptsUs) else queue.offer(buffer, ptsUs)
+        if (!accepted) {
+            pcmOverflowFrames += samples
             noteDrop("decoded PCM exceeds reserved capacity")
         }
     }
@@ -503,13 +534,13 @@ class AudioPipeline(
         val output = track ?: return
         val current = config ?: return
         val queue = pcm ?: return
+        if (!playing && writtenFrames == 0L && queue.first == null) return
         val frameBytes = current.channels * 2
         val nowUs = nowUs()
-        val playedFrames = playbackHead(output)
-        var queuedFrames = (writtenFrames - playedFrames).coerceAtLeast(0)
+        val playedFrames = if (playing) playbackHead(output, nowUs) else 0L
+        val queuedFrames = writtenFrames - playedFrames
         if (queuedFrames == 0L) lastHeadProgressUs = nowUs
         if (playing && queuedFrames == 0L && emptyTrackSinceUs == null) emptyTrackSinceUs = nowUs
-        if (queuedFrames > 0L) emptyTrackSinceUs = null
         if (playing && queuedFrames == 0L && AudioPlaybackTiming.shouldReprime(emptyTrackSinceUs, nowUs, MAX_GAP_FILL_US)) {
             // A frame/time correlation cannot be extrapolated through an underrun.
             Log.i(TAG, "AudioTrack sustained underrun; re-priming after ${nowUs - checkNotNull(emptyTrackSinceUs)} us")
@@ -517,7 +548,7 @@ class AudioPipeline(
             output.flush()
             resetPlaybackClock()
             trackResetCount++
-            queuedFrames = 0
+            return
         }
         if (playing && queuedFrames > 0 && nowUs - lastHeadProgressUs > MAX_TRACK_BUFFER_US) {
             output.pause()
@@ -527,23 +558,29 @@ class AudioPipeline(
             noteDrop("stalled playback clock; track buffer reset")
             return
         }
-        val requestedFrames = (current.sampleRate * TRACK_AHEAD_US / 1_000_000).toInt()
-        // Before API 31 the start threshold cannot be lowered independently of
-        // the track buffer. Filling its actual minimum avoids a startup stall.
-        val capacityFrames = if (Build.VERSION.SDK_INT < 31) {
-            max(requestedFrames, output.bufferSizeInFrames)
-        } else requestedFrames
-        var roomFrames = (capacityFrames - queuedFrames).toInt().coerceAtLeast(0)
-        startPrimedTrack(output, capacityFrames, nowUs)
+        if (primeFrames == 0) {
+            // The effective buffer and start threshold can differ from the requested values.
+            // Legacy tracks need a full buffer. Newer tracks can play short bursts at deadline.
+            val size = output.bufferSizeInFrames
+            check(size > 0) { "Invalid AudioTrack buffer size" }
+            val threshold = if (Build.VERSION.SDK_INT >= 31) {
+                try { output.startThresholdInFrames } catch (_: RuntimeException) { size }
+            } else size
+            primeFrames = if (threshold in 1..size) threshold else size
+            val target = (current.sampleRate * TRACK_AHEAD_US / 1_000_000).toInt()
+            trackAheadFrames = target.coerceIn(primeFrames, size)
+        }
+        var roomFrames = (trackAheadFrames - queuedFrames).toInt().coerceAtLeast(0)
+        startPrimedTrack(output, nowUs)
         // Correct a late prefix and refill in the same turn. Sleeping between
         // trimmed packets starves the track and moves its hardware clock later.
-        repeat(MAX_QUEUED_FRAMES) {
+        for (attempt in 0 until MAX_QUEUED_FRAMES) {
             if (roomFrames == 0) return
-            val first = queue.first ?: return
+            val first = queue.first ?: break
             val firstPtsUs = queue.presentationTimeUs(first)
             val expectedUs = if (!playing) {
                 (primingPtsUs ?: max(nowUs, firstPtsUs)) + writtenFrames * 1_000_000 / current.sampleRate
-            } else nextPlaybackUs(output, current.sampleRate, nowUs)
+            } else nextPlaybackUs(output, current.sampleRate, nowUs, writtenFrames == playedFrames)
             if (clockLogsRemaining > 0 && (lastClockLogUs == Long.MIN_VALUE || nowUs - lastClockLogUs >= 200_000)) {
                 clockLogsRemaining--
                 lastClockLogUs = nowUs
@@ -556,42 +593,59 @@ class AudioPipeline(
                 lateTrimmedFrames += trimmed
                 noteDrop("late PCM trimmed to playback clock latenessUs=${expectedUs - firstPtsUs} written=$writtenFrames played=$playedFrames")
             }
-            val next = queue.first ?: return
+            val next = queue.first ?: break
             val ptsUs = queue.presentationTimeUs(next)
-            if (playing && AudioPlaybackTiming.shouldWait(ptsUs, nowUs, expectedUs, TRACK_AHEAD_US)) return
-            val errorUs = ptsUs - expectedUs
-            if (errorUs > CLOCK_TOLERANCE_US) {
+            if (AudioPlaybackTiming.shouldWait(ptsUs, nowUs, expectedUs, MAX_GAP_FILL_US)) break
+            val gap = AudioPlaybackTiming.gapFrames(ptsUs, expectedUs, lastPcmEndUs, current.sampleRate,
+                current.samplesPerFrame, CLOCK_TOLERANCE_US)
+            if (gap > 0) {
                 if (writtenFrames == 0L) return
-                if (errorUs > MAX_GAP_FILL_US) {
-                    if (!playing) {
-                        // A discontinuity cannot leave an underfilled paused track stuck forever.
-                        output.flush()
-                        resetPlaybackClock()
-                        trackResetCount++
-                    }
-                    return
-                }
-                val frames = min(roomFrames, min(silence.capacity() / frameBytes,
-                    (errorUs * current.sampleRate / 1_000_000).toInt()))
-                val zeros = silence.duplicate().apply { clear(); limit(frames * frameBytes) }
-                totalSilenceWrittenFrames += writeTrack(output, zeros, frames * frameBytes, frameBytes) / frameBytes
-                return
+                val frames = minOf(gap, roomFrames, silence.capacity() / frameBytes)
+                val count = writeSilence(output, frames, frameBytes)
+                roomFrames -= count
+                startPrimedTrack(output, nowUs)
+                if (count < frames) return
+                continue
             }
             val bytes = min(next.buffer.remaining(), roomFrames * frameBytes)
-            val slice = next.buffer.duplicate().apply { limit(position() + bytes) }
-            val count = writeTrack(output, slice, bytes, frameBytes)
+            // AudioTrack advances the supplied buffer by the successful byte count.
+            val count = writeTrack(output, next.buffer, bytes, frameBytes)
             totalPcmWrittenFrames += count / frameBytes
-            queue.consume(count)
-            if (count > 0 && primingPtsUs == null) primingPtsUs = ptsUs
-            startPrimedTrack(output, capacityFrames, nowUs)
+            queue.consumeWritten(count)
+            if (count > 0) {
+                if (primingPtsUs == null) primingPtsUs = ptsUs
+                lastPcmEndUs = ptsUs + count / frameBytes * 1_000_000L / current.sampleRate
+            }
+            startPrimedTrack(output, nowUs)
             roomFrames -= count / frameBytes
             if (count < bytes) return
         }
+        // A short sound (or one followed by a discontinuity) may never receive another
+        // packet. After a grace period, pad just enough to let the hardware play it.
+        // A drained track can require the same threshold again without leaving PLAYING.
+        val startUs = when {
+            !playing -> primingPtsUs ?: return
+            emptyTrackSinceUs != null -> lastHeadProgressUs
+            else -> return
+        }
+        val padding = AudioPlaybackTiming.startPadding(writtenFrames - playedFrames, primeFrames, startUs, nowUs,
+            CLOCK_TOLERANCE_US)
+        if (padding > 0) {
+            writeSilence(output, min(padding, silence.capacity() / frameBytes), frameBytes)
+            startPrimedTrack(output, nowUs)
+        }
     }
 
-    private fun startPrimedTrack(output: AudioTrack, capacityFrames: Int, nowUs: Long) {
+    private fun writeSilence(output: AudioTrack, frames: Int, frameBytes: Int): Int {
+        silence.clear()
+        val count = writeTrack(output, silence, frames * frameBytes, frameBytes) / frameBytes
+        totalSilenceWrittenFrames += count
+        return count
+    }
+
+    private fun startPrimedTrack(output: AudioTrack, nowUs: Long) {
         val firstPtsUs = primingPtsUs ?: return
-        if (!playing && AudioPlaybackTiming.canStart(writtenFrames, capacityFrames, firstPtsUs, nowUs,
+        if (!playing && AudioPlaybackTiming.canStart(writtenFrames, primeFrames, firstPtsUs, nowUs,
                 CLOCK_TOLERANCE_US)) {
             output.play()
             playing = true
@@ -601,9 +655,32 @@ class AudioPipeline(
 
     private fun writeTrack(output: AudioTrack, buffer: ByteBuffer, bytes: Int, frameBytes: Int): Int {
         val count = output.write(buffer, bytes, AudioTrack.WRITE_NON_BLOCKING)
-        check(count >= 0) { "AudioTrack write error $count (muting is not a write error)" }
+        if (count == AudioTrack.ERROR_DEAD_OBJECT) {
+            // The route disappeared. Keep the current packet and decoder alive, but
+            // propagate repeated failures instead of continually opening new tracks.
+            val now = nowUs()
+            check(lastTrackRecoveryUs == Long.MIN_VALUE || now - lastTrackRecoveryUs >= TRACK_RECOVERY_INTERVAL_US) {
+                "Replacement AudioTrack also became unavailable"
+            }
+            lastTrackRecoveryUs = now
+            output.release()
+            track = null
+            resetPlaybackClock()
+            track = createTrack(checkNotNull(config))
+            appliedVolume = Float.NaN
+            applyVolume()
+            trackResetCount++
+            Log.w(TAG, "Recreated unavailable AudioTrack")
+            return 0
+        }
+        check(count in 0..bytes) { "AudioTrack write error $count" }
         check(count % frameBytes == 0) { "AudioTrack wrote a partial PCM sample frame" }
         writtenFrames += count / frameBytes
+        // A paused track can accept less than the reported size after a route change.
+        // A short transfer is the platform's indication that priming has reached capacity.
+        if (!playing && count < bytes && writtenFrames > 0 && writtenFrames < primeFrames) {
+            primeFrames = writtenFrames.toInt()
+        }
         if (count > 0 && !loggedFirstWrite) {
             loggedFirstWrite = true
             Log.i(TAG, "first_audio_track_write codec=${config?.codec} frames=${count / frameBytes} volume=$volume")
@@ -611,26 +688,28 @@ class AudioPipeline(
         return count
     }
 
-    private fun playbackHead(output: AudioTrack): Long {
-        val head = output.playbackHeadPosition.toLong() and 0xffff_ffffL
-        if (head != lastHead) lastHeadProgressUs = nowUs()
-        if (head < lastHead) headWrap += 1L shl 32
-        lastHead = head
-        val played = (headWrap + head).coerceAtMost(writtenFrames)
-        totalPlayedFrames += (played - observedPlayedFrames).coerceAtLeast(0)
+    private fun playbackHead(output: AudioTrack, nowUs: Long): Long {
+        val head = AudioPlaybackTiming.framePosition(output.playbackHeadPosition.toLong(), writtenFrames)
+        val played = max(observedPlayedFrames, head)
+        if (played > observedPlayedFrames) {
+            lastHeadProgressUs = nowUs
+            emptyTrackSinceUs = null
+        }
+        totalPlayedFrames += played - observedPlayedFrames
         observedPlayedFrames = played
         return played
     }
 
-    private fun nextPlaybackUs(output: AudioTrack, sampleRate: Int, nowUs: Long): Long {
+    private fun nextPlaybackUs(output: AudioTrack, sampleRate: Int, nowUs: Long, empty: Boolean): Long {
         if (lastTimestampPollUs == Long.MIN_VALUE || nowUs - lastTimestampPollUs >= playbackClock.pollIntervalUs) {
             lastTimestampPollUs = nowUs
-            val available = output.getTimestamp(timestamp)
-            playbackClock.observe(if (available) timestamp.framePosition else -1L,
-                timestamp.nanoTime / 1000, writtenFrames, sampleRate, nowUs)
+            val frame = if (output.getTimestamp(timestamp)) {
+                AudioPlaybackTiming.framePosition(timestamp.framePosition, writtenFrames)
+            } else -1L
+            playbackClock.observe(frame, timestamp.nanoTime / 1000, writtenFrames, sampleRate, nowUs)
         }
         val fallbackUs = checkNotNull(primingPtsUs) + writtenFrames * 1_000_000 / sampleRate
-        return playbackClock.nextPlaybackUs(writtenFrames, sampleRate, fallbackUs, nowUs)
+        return playbackClock.nextPlaybackUs(writtenFrames, sampleRate, fallbackUs, nowUs, empty)
     }
 
     private fun applyVolume() {
@@ -646,9 +725,27 @@ class AudioPipeline(
         pcm?.clear()
         track?.pause()
         track?.flush()
-        decoder?.flush()
+        decoder?.let {
+            it.flush()
+            // MediaCodec can discard csd-0 on a flush before output or a format change.
+            pendingAacCsd = !aacOutputStarted
+        }
         alacDecoder?.flush()
         resetPlaybackClock()
+        publishDiagnostics()
+    }
+
+    private fun resubmitAacCsd(): Boolean {
+        val codec = checkNotNull(decoder)
+        val csd = checkNotNull(config?.audioSpecificConfig)
+        val index = codec.dequeueInputBuffer(0)
+        if (index < 0) return false
+        val input = checkNotNull(codec.getInputBuffer(index))
+        input.clear()
+        input.put(csd)
+        codec.queueInputBuffer(index, 0, csd.size, 0L, MediaCodec.BUFFER_FLAG_CODEC_CONFIG)
+        pendingAacCsd = false
+        return true
     }
 
     private fun releaseResources() {
@@ -656,6 +753,8 @@ class AudioPipeline(
         pcm = null
         val oldDecoder = decoder
         decoder = null
+        aacOutputStarted = false
+        pendingAacCsd = false
         decoderName = null
         val oldAlac = alacDecoder
         alacDecoder = null
@@ -669,8 +768,7 @@ class AudioPipeline(
         try { oldTrack?.release() } catch (error: Exception) { Log.w(TAG, "AudioTrack release failed", error) }
         val oldFocus = focusRequest
         focusRequest = null
-        focusGeneration++
-        focusEvents.set(null)
+        inbox.resetFocus()
         if (oldFocus != null) {
             try { audioManager.abandonAudioFocusRequest(oldFocus) } catch (error: Exception) {
                 Log.w(TAG, "Audio focus cleanup failed", error)
@@ -680,6 +778,7 @@ class AudioPipeline(
         config = null
         appliedVolume = Float.NaN
         resetPlaybackClock()
+        publishDiagnostics()
     }
 
     private fun resetPlaybackClock() {
@@ -689,8 +788,9 @@ class AudioPipeline(
         primingPtsUs = null
         writtenFrames = 0
         observedPlayedFrames = 0
-        headWrap = 0
-        lastHead = 0
+        primeFrames = 0
+        trackAheadFrames = 0
+        lastPcmEndUs = Long.MIN_VALUE
         lastHeadProgressUs = nowUs()
         emptyTrackSinceUs = null
         playbackClock.reset()
@@ -699,29 +799,26 @@ class AudioPipeline(
 
     private fun publishDiagnostics() {
         val queue = pcm
-        diagnostics = AudioPlaybackDiagnostics(totalPcmWrittenFrames, totalPlayedFrames,
-            queue?.queuedFrames ?: 0, queue?.pendingFrames ?: 0, queue?.capacityFrames ?: 0,
+        val queued = queue?.queuedFrames ?: 0
+        val pending = queue?.pendingFrames ?: 0
+        val capacity = queue?.capacityFrames ?: 0
+        val previous = diagnostics
+        if (previous.totalPcmWrittenFrames == totalPcmWrittenFrames && previous.totalPlayedFrames == totalPlayedFrames &&
+            previous.queuedPcmFrames == queued && previous.pendingDecoderFrames == pending &&
+            previous.pcmCapacityFrames == capacity && previous.pcmOverflowFrames == pcmOverflowFrames &&
+            previous.lateTrimmedFrames == lateTrimmedFrames && previous.trackResetCount == trackResetCount &&
+            previous.totalSilenceWrittenFrames == totalSilenceWrittenFrames
+        ) return
+        diagnostics = AudioPlaybackDiagnostics(totalPcmWrittenFrames, totalPlayedFrames, queued, pending, capacity,
             pcmOverflowFrames, lateTrimmedFrames, trackResetCount, totalSilenceWrittenFrames)
     }
 
     private fun disableIngress() = synchronized(stateLock) {
         ingressConfig = null
-        clearIncomingLocked()
-    }
-
-    private fun clearIncomingLocked() {
         incoming.clear()
-        incomingBytes = 0
-        incomingDurationUs = 0
-        lastIngressPtsUs = Long.MIN_VALUE
     }
 
-    private fun removeInput(): InputFrame? = synchronized(stateLock) {
-        val input = incoming.pollFirst() ?: return@synchronized null
-        incomingBytes -= input.bytes.size
-        incomingDurationUs -= input.durationUs
-        input
-    }
+    private fun removeInput() = synchronized(stateLock) { incoming.pollFirst() }
 
     private fun noteDrop(reason: String) {
         val now = nowUs()
@@ -745,12 +842,9 @@ class AudioPipeline(
 
     private fun nowUs(): Long = System.nanoTime() / 1000
 
-    private data class InputFrame(val bytes: ByteArray, val ptsUs: Long, val durationUs: Long)
-    private data class FocusEvent(val generation: Long, val change: Int)
     private sealed class Command(val result: CompletableFuture<Boolean>) {
         class Configure(val config: AudioConfig, result: CompletableFuture<Boolean>) : Command(result)
         class Flush(result: CompletableFuture<Boolean>) : Command(result)
-        class Close(result: CompletableFuture<Boolean>) : Command(result)
     }
 
     companion object {
@@ -851,6 +945,7 @@ class AudioPipeline(
         private const val MAX_QUEUE_BYTES = 256 * 1024
         private const val QUEUE_DURATION_US = 160_000L
         private const val TRACK_AHEAD_US = 40_000L
+        private const val TRACK_RECOVERY_INTERVAL_US = 5_000_000L
         private const val MAX_TRACK_BUFFER_US = 250_000L
         private const val CLOCK_TOLERANCE_US = 15_000L
         private const val MAX_LATE_US = 120_000L
@@ -873,8 +968,29 @@ internal class AudioDecoderInventory<I, C : Any>(
     }
 }
 
-/** Ceiling prevents repeatedly retaining a sub-sample late remainder. */
 internal object AudioPlaybackTiming {
+    // Both AudioTrack counters wrap at 2^32. The queue can never span a wrap, so
+    // the latest position no later than writtenFrames is unambiguous. A stale
+    // backward reading must not be mistaken for an entire extra cycle.
+    fun framePosition(position: Long, writtenFrames: Long): Long =
+        writtenFrames - ((writtenFrames - position) and 0xffff_ffffL)
+
+    fun startPadding(writtenFrames: Long, primeFrames: Int, firstPtsUs: Long, nowUs: Long, graceUs: Long): Int =
+        if (writtenFrames in 1L until primeFrames.toLong() && nowUs - firstPtsUs >= graceUs)
+            primeFrames - writtenFrames.toInt() else 0
+
+    fun gapFrames(ptsUs: Long, expectedUs: Long, lastPcmEndUs: Long, sampleRate: Int,
+                  samplesPerPacket: Int, toleranceUs: Long): Int {
+        val aheadUs = ptsUs - expectedUs
+        if (aheadUs <= 0) return 0
+        // A missing ALAC or ELD packet is shorter than the clock jitter tolerance.
+        // Only fill small offsets when a whole packet is absent from the source timeline.
+        val missing = lastPcmEndUs != Long.MIN_VALUE &&
+            ptsUs - lastPcmEndUs >= samplesPerPacket * 1_000_000L / sampleRate - 1
+        if (!missing && aheadUs <= toleranceUs) return 0
+        return ((aheadUs * sampleRate + 500_000) / 1_000_000).toInt()
+    }
+
     fun shouldReprime(emptySinceUs: Long?, nowUs: Long, gapToleranceUs: Long): Boolean =
         emptySinceUs != null && nowUs - emptySinceUs >= gapToleranceUs
 
@@ -894,11 +1010,14 @@ internal object AudioPlaybackTiming {
 
 /** Worker-owned PCM plus the capacity promised to not-yet-drained decoder output. */
 internal class AudioPcmQueue(private val sampleRate: Int, channels: Int, budgetUs: Long, private val maxBuffers: Int) {
-    data class Frame(val buffer: ByteBuffer, val ptsUs: Long)
+    class Frame(val buffer: ByteBuffer, var ptsUs: Long, val reusable: Boolean = false)
 
     private val frameBytes = channels * 2
     val capacityFrames = (sampleRate * budgetUs / 1_000_000).toInt()
     private val frames = ArrayDeque<Frame>()
+    private val spare = ArrayDeque<Frame>()
+    private var lastSubmittedPtsUs = Long.MIN_VALUE
+    private var expiredThroughUs = Long.MIN_VALUE
     var queuedFrames = 0
         private set
     var pendingFrames = 0
@@ -924,21 +1043,65 @@ internal class AudioPcmQueue(private val sampleRate: Int, channels: Int, budgetU
     fun canReserve(samples: Int): Boolean = samples > 0 && frames.size < maxBuffers &&
         samples.toLong() + queuedFrames + pendingFrames <= capacityFrames
 
-    fun reserve(samples: Int) {
+    fun reserve(samples: Int, ptsUs: Long = Long.MAX_VALUE) {
         check(canReserve(samples)) { "Decoder input exceeds PCM capacity" }
         pendingFrames += samples
+        lastSubmittedPtsUs = ptsUs
     }
 
-    fun decoded(samples: Int) {
+    fun needsDrain(cutoffUs: Long): Boolean = pendingFrames > 0 && lastSubmittedPtsUs >= cutoffUs
+
+    fun expirePendingBefore(cutoffUs: Long): Int {
+        if (pendingFrames == 0 || needsDrain(cutoffUs)) return 0
+        val expired = pendingFrames
+        expiredThroughUs = lastSubmittedPtsUs
+        pendingFrames = 0
+        return expired
+    }
+
+    fun decoded(samples: Int, ptsUs: Long = Long.MAX_VALUE) {
         require(samples >= 0)
+        if (ptsUs <= expiredThroughUs) return
         pendingFrames = (pendingFrames - samples).coerceAtLeast(0)
     }
 
+    /** Borrow until offer() or the next borrow. A rejected packet leaves its slot reusable. */
+    fun writableOutput(samples: Int, direct: Boolean): ByteBuffer {
+        check(canReserve(samples)) { "Decoder output exceeds PCM capacity" }
+        val bytes = samples * frameBytes
+        val cached = spare.peekLast()?.buffer
+        val output = if (cached == null || cached.capacity() < bytes || cached.isDirect != direct) {
+            if (cached != null) spare.removeLast()
+            val storage = if (direct) ByteBuffer.allocateDirect(bytes) else ByteBuffer.allocate(bytes)
+            spare.addLast(Frame(storage, 0, reusable = true))
+            storage
+        } else cached
+        output.clear()
+        output.limit(bytes)
+        return output
+    }
+
+    /** Copy borrowed MediaCodec data before its output index is released. */
+    fun copyOutput(buffer: ByteBuffer, ptsUs: Long): Boolean {
+        require(buffer.remaining() % frameBytes == 0)
+        val samples = buffer.remaining() / frameBytes
+        if (!canReserve(samples)) return false
+        val output = writableOutput(samples, direct = true)
+        output.put(buffer)
+        output.flip()
+        return offer(output, ptsUs)
+    }
+
+    /** Transfers ownership of a PCM input or a borrowed decoder slot to this queue. */
     fun offer(buffer: ByteBuffer, ptsUs: Long): Boolean {
         require(buffer.remaining() % frameBytes == 0)
         val samples = buffer.remaining() / frameBytes
         if (!canReserve(samples)) return false
-        frames.addLast(Frame(buffer.slice(), ptsUs))
+        val frame = if (spare.peekLast()?.buffer === buffer) {
+            check(buffer.position() == 0)
+            spare.removeLast().also { it.ptsUs = ptsUs }
+        } else Frame(if (buffer.position() == 0) buffer else buffer.slice(), ptsUs)
+        frames.addLast(frame)
         queuedFrames += samples
         return true
     }
@@ -947,12 +1110,25 @@ internal class AudioPcmQueue(private val sampleRate: Int, channels: Int, budgetU
         val frame = checkNotNull(first)
         require(bytes in 0..frame.buffer.remaining() && bytes % frameBytes == 0)
         frame.buffer.position(frame.buffer.position() + bytes)
+        consumeWritten(bytes)
+    }
+
+    /** AudioTrack.write already advanced the buffer by the returned byte count. */
+    fun consumeWritten(bytes: Int) {
+        val frame = checkNotNull(first)
+        require(bytes in 0..frame.buffer.position() && bytes % frameBytes == 0)
         queuedFrames -= bytes / frameBytes
-        if (!frame.buffer.hasRemaining()) frames.removeFirst()
+        if (!frame.buffer.hasRemaining()) {
+            frames.removeFirst()
+            if (frame.reusable) spare.addLast(frame)
+        }
     }
 
     fun clear() {
         frames.clear()
+        spare.clear()
+        lastSubmittedPtsUs = Long.MIN_VALUE
+        expiredThroughUs = Long.MIN_VALUE
         queuedFrames = 0
         pendingFrames = 0
     }
@@ -965,6 +1141,7 @@ internal class AudioPlaybackClock(private val toleranceUs: Long, private val max
     private var observedAtUs = 0L
     private var stable = false
     private var calibratedOriginUs: Long? = null
+    private var resumeOriginUs: Long? = null
     private var calibratedObservationUs = Long.MIN_VALUE
 
     // AudioTrack's short-term timestamp differences are not meaningful after
@@ -986,21 +1163,28 @@ internal class AudioPlaybackClock(private val toleranceUs: Long, private val max
         observedAtUs = nowUs
     }
 
-    fun nextPlaybackUs(writtenFrames: Long, sampleRate: Int, fallbackUs: Long, nowUs: Long): Long {
-        if (stable && nowUs - observedAtUs <= maxAgeUs && frame <= writtenFrames) {
+    fun nextPlaybackUs(writtenFrames: Long, sampleRate: Int, fallbackUs: Long, nowUs: Long,
+                       empty: Boolean = false): Long {
+        val durationUs = writtenFrames * 1_000_000 / sampleRate
+        if (stable && calibratedObservationUs != observedAtUs &&
+            nowUs - observedAtUs <= maxAgeUs && frame <= writtenFrames
+        ) {
             val predictedUs = timeUs + (writtenFrames - frame) * 1_000_000 / sampleRate
             if (predictedUs >= nowUs - toleranceUs && predictedUs <= nowUs + maxAgeUs) {
-                if (calibratedObservationUs != observedAtUs) {
-                    val origin = timeUs - frame * 1_000_000 / sampleRate
-                    calibratedOriginUs = calibratedOriginUs?.let { it + (origin - it) / 20 } ?: origin
-                    calibratedObservationUs = observedAtUs
-                }
-                return max(nowUs, checkNotNull(calibratedOriginUs) + writtenFrames * 1_000_000 / sampleRate)
+                val origin = timeUs - frame * 1_000_000 / sampleRate
+                calibratedOriginUs = calibratedOriginUs?.let { it + (origin - it) / 20 } ?: origin
+                calibratedObservationUs = observedAtUs
             }
         }
         // Retain the last validated hardware mapping during a temporary timestamp failure.
-        val calibratedUs = calibratedOriginUs?.let { it + writtenFrames * 1_000_000 / sampleRate }
-        return max(nowUs, calibratedUs ?: fallbackUs)
+        val nextUs = (calibratedOriginUs ?: resumeOriginUs)?.let { it + durationUs } ?: fallbackUs
+        if (empty && nextUs < nowUs) {
+            // No frames advanced during this underrun. Re-anchor on refill so written
+            // silence and PCM immediately advance the append time, even without timestamps.
+            reset()
+            resumeOriginUs = nowUs - durationUs
+        }
+        return max(nowUs, nextUs)
     }
 
     fun reset() {
@@ -1009,6 +1193,7 @@ internal class AudioPlaybackClock(private val toleranceUs: Long, private val max
         observedAtUs = 0
         stable = false
         calibratedOriginUs = null
+        resumeOriginUs = null
         calibratedObservationUs = Long.MIN_VALUE
     }
 }

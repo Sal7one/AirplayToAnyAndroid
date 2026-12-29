@@ -10,9 +10,9 @@ class VideoTimingMetricsTest {
         metrics.recordInput(10, 1)
         metrics.recordInput(30, 12)
         metrics.recordOutput(0)
-        metrics.recordOutput(60)
+        metrics.recordOutput(60, superseded = true)
         assertNull(metrics.snapshotIfDue(99))
-        assertEquals(VideoTimingMetrics.Snapshot(2, 2, 12, 20, 30, 1, 60), metrics.snapshotIfDue(100))
+        assertEquals(VideoTimingMetrics.Snapshot(2, 2, 12, 20, 30, 1, 60, 1), metrics.snapshotIfDue(100))
         assertEquals(VideoTimingMetrics.Snapshot(0, 0, 0, 0, 0, 0, 0), metrics.snapshotIfDue(200))
     }
 

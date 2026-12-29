@@ -6,6 +6,13 @@ import com.sal7one.tvtestproject.receiver.media.AudioSpecificConfig
 
 /** Wire integers are validated as 64-bit values before any narrowing conversion. */
 internal object LegacyNegotiation {
+    /** Empty TEARDOWN ends the session. Validate the entire list before closing any one stream. */
+    fun teardownStreams(root: Map<String, Any?>): List<Map<String, Any?>> {
+        val value = root["streams"]
+        if (value is List<*> && value.isEmpty()) return emptyList()
+        return streams(root)
+    }
+
     fun streams(root: Map<String, Any?>): List<Map<String, Any?>> {
         if (!root.containsKey("streams")) return emptyList()
         val entries = root["streams"]

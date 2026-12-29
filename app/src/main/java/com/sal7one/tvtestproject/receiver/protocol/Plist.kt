@@ -44,7 +44,7 @@ object Plist {
 
     fun decode(body: ByteArray, limits: Limits = Limits()): Map<String, Any?> {
         if (body.isEmpty() || body.size > limits.maxBytes) fail("Invalid plist size")
-        val value = if (body.size >= 8 && body.copyOfRange(0, 8).contentEquals(header)) {
+        val value = if (body.size >= header.size && header.indices.all { body[it] == header[it] }) {
             BinaryReader(body, limits).read()
         } else {
             readXml(body, limits)
@@ -166,10 +166,16 @@ object Plist {
                     if (it < 8) fail("Object overlaps plist header")
                 }
             }
-            val sorted = offsets.sorted()
-            if (sorted.toSet().size != count) fail("Duplicate plist object offsets")
-            val boundaries = sorted.mapIndexed { index, start -> start to (sorted.getOrNull(index + 1) ?: table) }.toMap()
-            ends = IntArray(count) { checkNotNull(boundaries[offsets[it]]) }
+            // Most senders store objects in reference order. Only sort a temporary
+            // primitive array if offsets are unordered, keeping reference IDs intact.
+            val ordered = (1 until count).all { offsets[it - 1] < offsets[it] }
+            val sorted = if (ordered) offsets else offsets.sortedArray().also {
+                for (i in 1 until count) if (it[i - 1] == it[i]) fail("Duplicate plist object offsets")
+            }
+            ends = IntArray(count) { index ->
+                val next = (if (ordered) index else sorted.binarySearch(offsets[index])) + 1
+                if (next < count) sorted[next] else table
+            }
             active = BooleanArray(count)
         }
 
@@ -245,7 +251,10 @@ object Plist {
                         budget.bytes(bytes)
                         when (type) {
                             4 -> data.copyOfRange(position, position + count)
-                            5 -> strictDecode(data, position, count, Charsets.US_ASCII)
+                            5 -> {
+                                for (i in position until position + count) if (data[i] < 0) fail("Invalid plist string encoding")
+                                String(data, position, count, Charsets.US_ASCII)
+                            }
                             6 -> strictDecode(data, position, bytes.toInt(), Charsets.UTF_16BE)
                             else -> strictDecode(data, position, count, Charsets.UTF_8)
                         }
@@ -306,7 +315,7 @@ object Plist {
             val refWidth = width((nodes.size - 1).toLong())
             val output = ByteArrayOutputStream()
             output.write(header)
-            val offsets = mutableListOf<Int>()
+            val offsets = IntArray(nodes.size)
             fun number(value: Long, size: Int) { for (i in size - 1 downTo 0) output.write((value ushr (i * 8)).toInt() and 255) }
             fun length(type: Int, count: Int) {
                 if (count < 15) output.write(type or count) else {
@@ -316,8 +325,8 @@ object Plist {
                     number(count.toLong(), size)
                 }
             }
-            nodes.forEach { node ->
-                offsets.add(output.size())
+            nodes.forEachIndexed { index, node ->
+                offsets[index] = output.size()
                 when (val value = node.value) {
                     null -> output.write(0)
                     is Boolean -> output.write(if (value) 9 else 8)
@@ -342,7 +351,7 @@ object Plist {
                         val byteCount = value.length.toLong() * if (ascii) 1 else 2
                         if (byteCount > limits.maxBytes) fail("Plist string too large")
                         budget.bytes(byteCount)
-                        val bytes = strictEncode(value, if (ascii) Charsets.US_ASCII else Charsets.UTF_16BE)
+                        val bytes = if (ascii) value.toByteArray(Charsets.US_ASCII) else strictEncode(value, Charsets.UTF_16BE)
                         length(if (ascii) 0x50 else 0x60, value.length); output.write(bytes)
                     }
                     is List<*>, is Map<*, *> -> {

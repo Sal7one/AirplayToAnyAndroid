@@ -39,6 +39,8 @@ Actual emulator screenshots from earlier alpha builds. Playback uses a synthetic
 | More than one receiver | Stable generated device names distinguish your TV and phone in the Mac's mirroring menu. |
 | Local by design | No account, cloud relay, or analytics in the app. Your devices talk over the LAN. |
 
+The [development build](docs/PLAYBACK_PERFORMANCE.md) targets 70 ms in Responsive mode, 120 ms in Balanced (default), and 150 ms in Smooth. These are receiver buffering targets. The linked alpha.7 APK predates these changes.
+
 ## Connect
 
 1. Install the APK on your Android TV and open **FossMirrorTV**.

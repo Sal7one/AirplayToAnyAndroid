@@ -40,6 +40,10 @@ class ReceiverService : Service() {
     private val worker = Executors.newSingleThreadScheduledExecutor { task ->
         Thread(task, "FossMirrorTV-lifecycle")
     }
+    private val dnsWorker = Executors.newSingleThreadExecutor { task ->
+        Thread(task, "FossMirrorTV-discovery")
+    }
+    private val discovery = ReceiverDiscovery(dnsWorker, ::submit, ::advertise, ::publishCurrentStatus)
     private val listeners = CopyOnWriteArraySet<(ReceiverStatus) -> Unit>()
     private val binder = LocalBinder()
     private lateinit var connectivity: ConnectivityManager
@@ -57,11 +61,8 @@ class ReceiverService : Service() {
     private var generation = 0L
     private var engineStatus = lastStatus
     private val networkAddresses = mutableMapOf<Network, List<Inet4Address>>()
-    private val advertisements = mutableMapOf<Inet4Address, JmDNS>()
-    private var discoveryError: String? = null
     private var monitorError: String? = null
     private var surfaceError: String? = null
-    private var multicastLock: WifiManager.MulticastLock? = null
 
     inner class LocalBinder : Binder() {
         val name: String get() = receiverName
@@ -79,7 +80,9 @@ class ReceiverService : Service() {
         fun attachSurface(surface: Surface?) {
             if (desiredSurface === surface) return
             desiredSurface = surface
-            submit { attachCurrentSurface() }
+            // SurfaceView may reuse the same Surface object after destruction. Deliver the
+            // intervening null even if a new surface is already waiting when this task runs.
+            submit { attachSurfaceToEngine(surface) }
         }
 
         fun detachSurface(surface: Surface?) {
@@ -88,11 +91,7 @@ class ReceiverService : Service() {
 
         fun disconnectClient() {
             submit {
-                val current = engine
-                if (current == null) {
-                    startEngine()
-                    return@submit
-                }
+                val current = engine ?: return@submit
                 try {
                     current.disconnectClient()
                 } catch (error: Exception) {
@@ -129,7 +128,12 @@ class ReceiverService : Service() {
         )
         registerNetworkMonitor()
         worker.scheduleWithFixedDelay({
-            if (!destroyed && announcement != null) reconcileDiscovery()
+            if (!destroyed && announcement != null) {
+                discovery.retry()
+                if (monitorError != null) main.post {
+                    if (!destroyed && networkCallback == null) registerNetworkMonitor()
+                }
+            }
         }, DISCOVERY_RETRY_SECONDS, DISCOVERY_RETRY_SECONDS, TimeUnit.SECONDS)
     }
 
@@ -138,8 +142,12 @@ class ReceiverService : Service() {
             submit {
                 val stopped = stopEngine()
                 publishCurrentStatus()
-                main.post {
-                    if (!destroyed && stopped && stopSelfResult(startId)) stopForegroundNotification()
+                // Keep the foreground service alive for the DNS goodbyes. An intervening
+                // start has a newer startId and must not be stopped by this completion.
+                if (stopped) dnsWorker.execute {
+                    main.post {
+                        if (!destroyed && stopSelfResult(startId)) stopForegroundNotification()
+                    }
                 }
             }
             return START_NOT_STICKY
@@ -171,6 +179,7 @@ class ReceiverService : Service() {
         worker.execute {
             stopEngine()
             networkAddresses.clear()
+            dnsWorker.shutdown() // drain the queued unregister before retiring the worker
         }
         worker.shutdown()
         listeners.clear()
@@ -197,7 +206,6 @@ class ReceiverService : Service() {
                 submit {
                     if (generation == currentGeneration && engine != null) {
                         engineStatus = status
-                        publishCurrentStatus()
                         reconcileDiscovery()
                     }
                 }
@@ -212,8 +220,7 @@ class ReceiverService : Service() {
             announcement = started
             receiverName = started.name
             engineStatus = ReceiverStatus(ReceiverState.READY, getString(R.string.receiver_ready))
-            attachCurrentSurface()
-            acquireMulticastLock()
+            attachSurfaceToEngine(desiredSurface)
             reconcileDiscovery()
         } catch (error: Exception) {
             failStartup(candidate, error)
@@ -234,8 +241,7 @@ class ReceiverService : Service() {
         } catch (closeError: LinkageError) {
             Log.w(TAG, "Failed to close unavailable native receiver", closeError)
         }
-        closeAdvertisements()
-        releaseMulticastLock()
+        discovery.update(null)
         engineStatus = ReceiverStatus(
             ReceiverState.ERROR,
             getString(R.string.receiver_start_failed, error.message ?: error.javaClass.simpleName),
@@ -243,9 +249,9 @@ class ReceiverService : Service() {
         publishCurrentStatus()
     }
 
-    private fun attachCurrentSurface() {
+    private fun attachSurfaceToEngine(surface: Surface?) {
         try {
-            engine?.attachSurface(desiredSurface?.takeIf { it.isValid })
+            engine?.attachSurface(surface?.takeIf { it.isValid })
             surfaceError = null
         } catch (error: Exception) {
             Log.e(TAG, "Surface attachment failed", error)
@@ -259,6 +265,8 @@ class ReceiverService : Service() {
         val previous = engine
         engine = null
         announcement = null
+        // Send goodbyes concurrently with media shutdown, before waiting on any codecs.
+        discovery.update(null)
         var failure: Throwable? = null
         try {
             previous?.close()
@@ -270,11 +278,7 @@ class ReceiverService : Service() {
             Log.w(TAG, "Native receiver close failed", error)
             failure = error
             engine = previous
-        } finally {
-            closeAdvertisements()
-            releaseMulticastLock()
         }
-        discoveryError = null
         surfaceError = null
         engineStatus = if (failure == null) {
             ReceiverStatus(ReceiverState.STOPPED, getString(R.string.receiver_stopped))
@@ -291,15 +295,13 @@ class ReceiverService : Service() {
             override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
                 val addresses = ipv4Addresses(linkProperties)
                 submit {
-                    networkAddresses[network] = addresses
-                    reconcileDiscovery()
+                    if (networkAddresses.put(network, addresses) != addresses) reconcileDiscovery()
                 }
             }
 
             override fun onLost(network: Network) {
                 submit {
-                    networkAddresses.remove(network)
-                    reconcileDiscovery()
+                    if (networkAddresses.remove(network) != null) reconcileDiscovery()
                 }
             }
         }
@@ -312,13 +314,8 @@ class ReceiverService : Service() {
             networkCallback = callback
             submit {
                 monitorError = null
-                connectivity.activeNetwork?.let { network ->
-                    val capabilities = connectivity.getNetworkCapabilities(network)
-                    if (capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) == true ||
-                        capabilities?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET) == true) {
-                        networkAddresses[network] = ipv4Addresses(connectivity.getLinkProperties(network))
-                    }
-                }
+                // Android 9+ delivers initial link properties for every matching network.
+                // Avoid a second, potentially stale synchronous default-network snapshot.
                 reconcileDiscovery()
             }
         } catch (error: Exception) {
@@ -338,70 +335,71 @@ class ReceiverService : Service() {
             .filter { !it.isLoopbackAddress && !it.isAnyLocalAddress && !it.isMulticastAddress }
 
     private fun reconcileDiscovery() {
-        val started = announcement ?: run {
-            publishCurrentStatus()
-            return
-        }
-        if (engineStatus.state == ReceiverState.ERROR || engineStatus.state == ReceiverState.STOPPED) {
-            closeAdvertisements()
-            publishCurrentStatus()
-            return
-        }
-        val addresses = networkAddresses.values.flatten().toSet()
-        for (address in advertisements.keys.toList()) {
-            if (address !in addresses) advertisements.remove(address)?.let { closeAdvertisement(it) }
-        }
-        discoveryError = null
-        for (address in addresses) {
-            if (destroyed) return
-            if (address in advertisements) continue
-            var dns: JmDNS? = null
-            try {
-                dns = JmDNS.create(address, started.name)
-                dns.registerService(ServiceInfo.create(
-                    "_airplay._tcp.local.", started.name, started.port, 0, 0,
-                    UxPlayDnsTxt.airplayTxt(started),
-                ))
-                dns.registerService(ServiceInfo.create(
-                    "_raop._tcp.local.",
-                    DeviceIdentity.raopServiceInstanceName(started.deviceId, started.name),
-                    started.port, 0, 0, UxPlayDnsTxt.raopTxt(started),
-                ))
-                advertisements[address] = dns
-                Log.i(TAG, "Advertised ${started.name} on ${address.hostAddress}:${started.port}")
-            } catch (error: Exception) {
-                dns?.let { closeAdvertisement(it) }
-                discoveryError = getString(
-                    R.string.receiver_discovery_failed,
-                    error.message ?: error.javaClass.simpleName,
-                )
-                Log.e(TAG, "Discovery registration failed on $address", error)
+        val started = announcement
+        // A failed media stream can recover on the next connection. Do not tear down the
+        // DNS records for a listener that is still accepting senders.
+        val listenerFailed = engineStatus.state == ReceiverState.ERROR && engine?.acceptingClients != true
+        if (started == null || listenerFailed || engineStatus.state == ReceiverState.STOPPED) {
+            discovery.update(null)
+        } else {
+            val networks = mutableMapOf<Inet4Address, Long>()
+            for ((network, addresses) in networkAddresses) {
+                for (address in addresses) networks[address] = network.networkHandle
             }
+            discovery.update(started, networks)
         }
         publishCurrentStatus()
     }
 
+    // The DNS worker owns the sockets and their multicast locks for the entire registration.
+    private fun advertise(address: Inet4Address, started: ReceiverAnnouncement): AutoCloseable {
+        val lock = acquireMulticastLock()
+        var dns: JmDNS? = null
+        try {
+            val service = JmDNS.create(address, started.name)
+            dns = service
+            service.registerService(ServiceInfo.create(
+                "_airplay._tcp.local.", started.name, started.port, 0, 0,
+                UxPlayDnsTxt.airplayTxt(started),
+            ))
+            service.registerService(ServiceInfo.create(
+                "_raop._tcp.local.",
+                DeviceIdentity.raopServiceInstanceName(started.deviceId, started.name),
+                started.port, 0, 0, UxPlayDnsTxt.raopTxt(started),
+            ))
+            Log.i(TAG, "Advertised ${started.name} on ${address.hostAddress}:${started.port}")
+            return AutoCloseable {
+                closeAdvertisement(service)
+                releaseMulticastLock(lock)
+            }
+        } catch (error: Exception) {
+            dns?.let { closeAdvertisement(it) }
+            releaseMulticastLock(lock)
+            Log.e(TAG, "Discovery registration failed on $address", error)
+            throw error
+        }
+    }
+
     private fun publishCurrentStatus() {
+        val discoveryError = discovery.failure
         val status = when {
             engineStatus.state == ReceiverState.ERROR || engineStatus.state == ReceiverState.STOPPED -> engineStatus
             surfaceError != null -> ReceiverStatus(ReceiverState.ERROR, surfaceError!!, engineStatus.peer)
             engineStatus.state == ReceiverState.CONNECTED || engineStatus.state == ReceiverState.STREAMING -> engineStatus
             monitorError != null -> ReceiverStatus(ReceiverState.ERROR, monitorError!!)
             announcement == null -> engineStatus
-            discoveryError != null -> ReceiverStatus(ReceiverState.ERROR, discoveryError!!)
-            advertisements.isEmpty() -> ReceiverStatus(ReceiverState.STARTING, getString(R.string.receiver_waiting_network))
-            else -> engineStatus.copy(state = ReceiverState.READY, message = getString(R.string.receiver_ready))
+            discovery.ready -> engineStatus.copy(state = ReceiverState.READY, message = getString(R.string.receiver_ready))
+            discoveryError != null -> ReceiverStatus(ReceiverState.ERROR, getString(
+                R.string.receiver_discovery_failed, discoveryError.message ?: discoveryError.javaClass.simpleName,
+            ))
+            networkAddresses.values.all { it.isEmpty() } ->
+                ReceiverStatus(ReceiverState.STARTING, getString(R.string.receiver_waiting_network))
+            else -> ReceiverStatus(ReceiverState.STARTING, getString(R.string.receiver_starting))
         }
         val port = announcement?.port
         publish(status.copy(addresses = networkAddresses.values.flatten().mapNotNull { address ->
             address.hostAddress?.let { host -> if (port != null) "$host:$port" else host }
         }.distinct().sorted()))
-    }
-
-    private fun closeAdvertisements() {
-        val previous = advertisements.values.toList()
-        advertisements.clear()
-        previous.forEach { closeAdvertisement(it) }
     }
 
     private fun closeAdvertisement(dns: JmDNS) {
@@ -417,25 +415,23 @@ class ReceiverService : Service() {
         }
     }
 
-    private fun acquireMulticastLock() {
-        try {
-            val wifi = applicationContext.getSystemService(WifiManager::class.java)
-            multicastLock = wifi?.createMulticastLock("FossMirrorTV-discovery")?.apply {
-                setReferenceCounted(false)
-                acquire()
-            }
-        } catch (error: Exception) {
-            Log.w(TAG, "Could not acquire Wi-Fi multicast lock", error)
+    private fun acquireMulticastLock(): WifiManager.MulticastLock? = try {
+        val wifi = applicationContext.getSystemService(WifiManager::class.java)
+        wifi?.createMulticastLock("FossMirrorTV-discovery")?.apply {
+            setReferenceCounted(false)
+            acquire()
         }
+    } catch (error: Exception) {
+        Log.w(TAG, "Could not acquire Wi-Fi multicast lock", error)
+        null
     }
 
-    private fun releaseMulticastLock() {
+    private fun releaseMulticastLock(multicastLock: WifiManager.MulticastLock?) {
         try {
             multicastLock?.let { if (it.isHeld) it.release() }
         } catch (error: Exception) {
             Log.w(TAG, "Could not release Wi-Fi multicast lock", error)
         }
-        multicastLock = null
     }
 
     private fun publish(status: ReceiverStatus) {

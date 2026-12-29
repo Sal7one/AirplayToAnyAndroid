@@ -3,17 +3,18 @@ package com.sal7one.tvtestproject.receiver.transport
 import com.sal7one.tvtestproject.receiver.AudioCodec
 import com.sal7one.tvtestproject.receiver.AudioConfig
 import java.io.IOException
-import java.net.DatagramPacket
-import java.net.DatagramSocket
 import java.net.InetAddress
 import java.net.InetSocketAddress
-import java.net.SocketTimeoutException
+import java.nio.ByteBuffer
+import java.nio.channels.DatagramChannel
+import java.nio.channels.SelectionKey
+import java.nio.channels.Selector
 
 /**
  * RAOP type-96 UDP audio (UxPlay lib/raop_rtp.c and lib/raop_buffer.c).
  * decrypt receives only the complete AES-CBC blocks; it MUST reset to the negotiated IV each call
  * and return exactly the same number of bytes. The partial clear tail is appended here.
- * onFrame receives the raw codec frame, without invented AAC AU/ADTS headers, and monotonic PTS.
+ * onFrame takes ownership of the raw codec frame (no AAC AU/ADTS headers) and receives monotonic PTS.
  * Callbacks must be nonblocking; exceptions stop this receiver and are exposed through failure.
  * https://github.com/FDH2/UxPlay/blob/master/lib/raop_rtp.c
  * https://github.com/FDH2/UxPlay/blob/master/lib/raop_buffer.c
@@ -28,34 +29,54 @@ class AudioRtpReceiver(
 ) : AutoCloseable {
     private val lock = Any()
     private val lifecycle = Any()
-    private val dataSocket: DatagramSocket
-    private val controlSocket: DatagramSocket
+    private val selector: Selector
+    private val data: DatagramChannel
+    private val control: DatagramChannel
     private val jitter: RaopJitterBuffer
     private var remoteControl: InetSocketAddress? = null
-    private var remoteDataPort: Int? = null
-    private var ssrc: Long? = null
+    private var remoteDataPort = -1
+    private var ssrc = -1L
     private var controlSequence = 0
     private var frameDelivered = false
-    private var dataThread: Thread? = null
-    private var controlThread: Thread? = null
+    private var thread: Thread? = null
     @Volatile private var running = false
     @Volatile private var closed = false
     @Volatile var failure: Throwable? = null
         private set
 
-    val dataPort: Int get() = dataSocket.localPort
-    val controlPort: Int get() = controlSocket.localPort
+    val dataPort: Int get() = data.socket().localPort
+    val controlPort: Int get() = control.socket().localPort
 
     init {
         require(config.sampleRate in 1..384_000 && config.samplesPerFrame > 0)
         val capacity = ((config.sampleRate.toLong() * clock.playoutDelayUs /
             (config.samplesPerFrame.toLong() * 1_000_000L)) + 8L).coerceIn(16L, 256L).toInt()
-        jitter = RaopJitterBuffer(capacity)
-        dataSocket = bindSocket()
+        jitter = RaopJitterBuffer(capacity, gapWaitUs = RaopJitterBuffer.lossWindowUs(clock.playoutDelayUs))
+        selector = Selector.open()
         try {
-            controlSocket = bindSocket()
+            data = openChannel()
+            try {
+                control = openChannel()
+            } catch (error: Throwable) {
+                data.close()
+                throw error
+            }
         } catch (error: Throwable) {
-            dataSocket.close()
+            selector.close()
+            throw error
+        }
+    }
+
+    private fun openChannel(): DatagramChannel {
+        val channel = DatagramChannel.open()
+        try {
+            channel.configureBlocking(false)
+            channel.socket().receiveBufferSize = 256 * 2048
+            channel.socket().bind(InetSocketAddress(0))
+            channel.register(selector, SelectionKey.OP_READ)
+            return channel
+        } catch (error: Throwable) {
+            channel.close()
             throw error
         }
     }
@@ -66,6 +87,7 @@ class AudioRtpReceiver(
         synchronized(lock) {
             check(!closed)
             remoteControl = InetSocketAddress(peer, port)
+            if (running) selector.wakeup()
         }
     }
 
@@ -74,101 +96,97 @@ class AudioRtpReceiver(
             check(!closed) { "Audio receiver is closed" }
             if (running) return
             running = true
-            controlThread = Thread({ controlLoop() }, "raop-control-$controlPort").apply { isDaemon = true }
-            dataThread = Thread({ dataLoop() }, "raop-audio-$dataPort").apply { isDaemon = true }
-            controlThread!!.start()
-            dataThread!!.start()
+            thread = Thread(::receiveLoop, "raop-audio-$dataPort").apply { isDaemon = true; start() }
         }
     }
 
     /** seq is the next sequence to accept, inclusive, as in UxPlay raop_buffer_flush. */
-    fun flush(seq: Int? = null) {
-        require(seq == null || seq in 0..65535)
+    fun flush(seq: Int? = null) = flush(seq) {}
+
+    /** Serialize the sink reset with frame delivery, including packets returned on the control port. */
+    internal fun flush(seq: Int?, flushSink: () -> Unit) {
         synchronized(lock) {
             jitter.flush(seq)
+            // Without RTP-Info the next packet establishes the new sequence. A queued
+            // pre-seek packet must not win that race. With a sequence, keep valid early
+            // data and let the normal window filter reject older packets.
+            if (seq == null && !closed) {
+                discardQueued(data)
+                discardQueued(control)
+            }
             frameDelivered = false
             clock.resetAudio()
+            flushSink()
         }
     }
 
-    private fun bindSocket(): DatagramSocket {
-        val socket = DatagramSocket(null)
-        try {
-            socket.bind(InetSocketAddress(0))
-            socket.soTimeout = 5
-            socket.receiveBufferSize = 256 * 2048
-            return socket
-        } catch (error: Throwable) {
-            socket.close()
-            throw error
+    private fun discardQueued(channel: DatagramChannel) {
+        // Truncate discarded packets. Bound work to one maximum window per socket
+        // so even a continuously transmitting sender cannot hold up the RTSP thread.
+        val scratch = ByteBuffer.allocate(1)
+        repeat(256) {
+            scratch.clear()
+            if (channel.receive(scratch) == null) return
         }
     }
 
-    private fun dataLoop() {
-        val bytes = ByteArray(65536)
-        val datagram = DatagramPacket(bytes, bytes.size)
+    // One owner for both sockets. An empty buffer has no timer, a gap wakes exactly for
+    // a retry/expiry, and retransmissions trigger delivery without waiting for more data.
+    private fun receiveLoop() {
+        val buffer = ByteBuffer.allocate(65536)
         try {
+            val dataKey = data.keyFor(selector)
+            val controlKey = control.keyFor(selector)
+            var timeoutMs = 0L
             while (running) {
-                try {
-                    datagram.length = bytes.size
-                    dataSocket.receive(datagram)
-                    if (datagram.address == peer) {
-                        val packet = RaopRtpPacket.parse(bytes, datagram.length)
-                        if (packet != null) synchronized(lock) {
-                            if (running && (remoteDataPort == null || remoteDataPort == datagram.port) &&
-                                acceptSsrc(packet.ssrc)
-                            ) {
-                                remoteDataPort = datagram.port
-                                jitter.offer(packet, clock.nowUs())
-                            }
-                        }
-                    }
-                } catch (_: SocketTimeoutException) {
-                    // Tick even with no packets so a lost sequence cannot stall the session forever.
-                }
-                synchronized(lock) {
-                    if (running) drainAndResend(clock.nowUs())
-                }
-            }
-        } catch (error: Exception) {
-            if (running) fail(error)
-        }
-    }
-
-    private fun controlLoop() {
-        val bytes = ByteArray(65536)
-        val datagram = DatagramPacket(bytes, bytes.size)
-        try {
-            while (running) {
-                try {
-                    datagram.length = bytes.size
-                    controlSocket.receive(datagram)
-                } catch (_: SocketTimeoutException) {
-                    continue
-                }
-                if (datagram.address != peer) continue
-                val packet = RaopControlPacket.parse(bytes, datagram.length) ?: continue
+                selector.select(timeoutMs)
                 synchronized(lock) {
                     if (!running) return
-                    val remote = remoteControl
-                    if (remote != null && remote.port != datagram.port) return@synchronized
-                    remoteControl = InetSocketAddress(peer, datagram.port)
-                    when (packet) {
-                        is RaopControlPacket.Sync -> clock.updateAudioSync(packet.rtp, packet.ntp, clock.nowUs())
-                        is RaopControlPacket.Resent -> if (acceptSsrc(packet.packet.ssrc)) {
-                            jitter.offer(packet.packet, clock.nowUs())
-                        }
-                    }
+                    val ready = selector.selectedKeys()
+                    if (controlKey in ready) receiveControl(buffer)
+                    if (dataKey in ready) receiveData(buffer)
+                    ready.clear()
+                    val nowUs = clock.nowUs()
+                    drainAndResend(nowUs)
+                    val wakeUs = jitter.nextWakeUs(nowUs, remoteControl != null)
+                    // Selector.select(0) blocks indefinitely. Round finite deadlines up to 1 ms.
+                    timeoutMs = if (wakeUs == Long.MAX_VALUE) 0L else
+                        ((wakeUs - clock.nowUs() + 999L) / 1000L).coerceAtLeast(1L)
                 }
             }
         } catch (error: Exception) {
-            if (running) fail(error)
+            synchronized(lifecycle) {
+                if (!running) return
+                failure = error
+                stop()
+            }
+            onFailure(error)
         }
     }
 
-    private fun acceptSsrc(value: Long): Boolean {
-        if (ssrc == null) ssrc = value
-        return ssrc == value
+    private fun receiveData(buffer: ByteBuffer) {
+        buffer.clear()
+        val sender = data.receive(buffer) as? InetSocketAddress ?: return
+        if (sender.address != peer || (remoteDataPort != -1 && sender.port != remoteDataPort)) return
+        val packet = RaopRtpPacket.parse(buffer.array(), buffer.position()) ?: return
+        if (ssrc != -1L && packet.ssrc != ssrc) return
+        if (jitter.offer(packet, clock.nowUs())) {
+            remoteDataPort = sender.port
+            ssrc = packet.ssrc
+        }
+    }
+
+    private fun receiveControl(buffer: ByteBuffer) {
+        buffer.clear()
+        val sender = control.receive(buffer) as? InetSocketAddress ?: return
+        if (sender.address != peer || (remoteControl != null && remoteControl != sender)) return
+        when (val packet = RaopControlPacket.parse(buffer.array(), buffer.position()) ?: return) {
+            is RaopControlPacket.Sync -> clock.updateAudioSync(packet.rtp, packet.ntp, clock.nowUs())
+            is RaopControlPacket.Resent -> {
+                if (packet.packet.ssrc != ssrc || !jitter.offerResent(packet.packet, clock.nowUs())) return
+            }
+        }
+        if (remoteControl == null) remoteControl = sender
     }
 
     private fun drainAndResend(nowUs: Long) {
@@ -184,31 +202,29 @@ class AudioRtpReceiver(
         val remote = remoteControl ?: return
         val missing = jitter.resendDue(nowUs) ?: return
         val request = RaopControlPacket.resendRequest(controlSequence++, missing.first, missing.count)
-        controlSocket.send(DatagramPacket(request, request.size, remote))
+        control.send(ByteBuffer.wrap(request), remote)
     }
 
-    private fun fail(error: Throwable) {
-        if (!running) return
-        failure = error
-        running = false
+    private fun stop() {
         closed = true
-        dataSocket.close()
-        controlSocket.close()
-        onFailure(error)
+        running = false
+        selector.wakeup()
+        try {
+            data.close()
+        } finally {
+            try { control.close() } finally { selector.close() }
+        }
     }
 
     override fun close() {
-        val threads = synchronized(lifecycle) {
-            closed = true
-            running = false
-            dataSocket.close()
-            controlSocket.close()
-            listOfNotNull(dataThread, controlThread)
+        val worker = synchronized(lifecycle) {
+            if (!closed) stop()
+            thread
         }
-        for (thread in threads) if (thread != Thread.currentThread()) {
+        if (worker != null && worker !== Thread.currentThread()) {
             try {
-                thread.join(1000L)
-                check(!thread.isAlive) { "Audio RTP worker did not stop" }
+                worker.join(1000L)
+                check(!worker.isAlive) { "Audio RTP worker did not stop" }
             } catch (_: InterruptedException) {
                 Thread.currentThread().interrupt()
                 throw IllegalStateException("Audio RTP shutdown interrupted")
@@ -220,10 +236,13 @@ class AudioRtpReceiver(
     companion object {
         internal fun decryptPayload(payload: ByteArray, decrypt: (ByteArray) -> ByteArray): ByteArray {
             val encryptedLength = payload.size / 16 * 16
-            if (encryptedLength == 0) return payload.copyOf()
-            val clear = decrypt(payload.copyOfRange(0, encryptedLength))
+            // parse() already detached this packet from the reusable datagram. For aligned
+            // payloads hand it straight to the callback and transfer its result to the sink.
+            if (encryptedLength == 0) return payload
+            val clear = decrypt(if (encryptedLength == payload.size) payload else payload.copyOf(encryptedLength))
             if (clear.size != encryptedLength) throw IOException("AES-CBC callback changed frame length")
-            return payload.copyOf().also { clear.copyInto(it) }
+            if (encryptedLength == payload.size) return clear
+            return clear.copyOf(payload.size).also { payload.copyInto(it, encryptedLength, encryptedLength) }
         }
     }
 }
@@ -234,9 +253,11 @@ internal data class RaopRtpPacket(
     val ssrc: Long,
     val payload: ByteArray,
 ) {
-    fun isNoData(): Boolean = payload.contentEquals(byteArrayOf(0x00, 0x68, 0x34, 0x00))
+    fun isNoData(): Boolean = payload.contentEquals(NO_DATA)
 
     companion object {
+        private val NO_DATA = byteArrayOf(0x00, 0x68, 0x34, 0x00)
+
         fun parse(bytes: ByteArray, length: Int = bytes.size, offset: Int = 0): RaopRtpPacket? {
             if (offset < 0 || length < 12 || offset > bytes.size - length) return null
             val header = bytes[offset].toInt() and 0xff
@@ -293,93 +314,141 @@ internal fun unsigned16(bytes: ByteArray, offset: Int): Int =
 internal fun unsigned32(bytes: ByteArray, offset: Int): Long =
     (unsigned16(bytes, offset).toLong() shl 16) or unsigned16(bytes, offset + 2).toLong()
 
-/** Bounded wrap-aware reorder buffer; missing packets expire after 60 ms, not 256 frames. */
+/** Sequence numbers span at most one window, including on either side of 65535 -> 0. */
 internal class RaopJitterBuffer(
     private val capacity: Int = 32,
     private val startupHoldUs: Long = 20_000L,
     private val gapWaitUs: Long = 60_000L,
 ) {
-    private data class Entry(val packet: RaopRtpPacket, val arrivedUs: Long)
+    init { require(capacity in 2..256 && startupHoldUs >= 0L && gapWaitUs > 0L) }
+
     data class Missing(val first: Int, val count: Int)
-    private val pending = HashMap<Int, Entry>()
-    private var expected: Int? = null
-    private var firstArrivalUs: Long? = null
-    private var gapSinceUs: Long? = null
-    private var lastResendUs: Long? = null
-    private var emitted = false
+
+    // Round storage up to a power of two dividing 65536. Keep the negotiated capacity
+    // as the admission bound, even when it is not a power of two.
+    private val slots = arrayOfNulls<RaopRtpPacket>(Integer.highestOneBit(capacity - 1) * 2)
+    private val arrivals = LongArray(slots.size)
+    private val mask = slots.lastIndex
+    private var expected = -1
+    private var newest = -1
+    private var firstArrivalUs = 0L
+    private var gapSinceUs = Long.MIN_VALUE
+    private var retryUs = Long.MIN_VALUE
+    private var requestedUntil = -1
     private var fixedSequence = false
-    val size: Int get() = pending.size
+    var size = 0
+        private set
     var lastPolledArrivalUs: Long = 0L
         private set
 
-    init { require(capacity in 2..256 && startupHoldUs >= 0L && gapWaitUs > 0L) }
-
     fun offer(packet: RaopRtpPacket, nowUs: Long): Boolean {
-        if (expected == null) expected = packet.sequence
-        var distance = sequenceDifference(packet.sequence, expected!!)
+        val sequence = packet.sequence
+        if (sequence !in 0..65535) return false
+        if (expected == -1) expected = sequence
+        val distance = sequenceDifference(sequence, expected)
         if (distance < 0) {
-            if (emitted || fixedSequence || -distance >= capacity ||
-                (firstArrivalUs != null && nowUs - firstArrivalUs!! >= startupHoldUs)
+            if (fixedSequence || -distance >= capacity || nowUs - firstArrivalUs >= startupHoldUs ||
+                sequenceDifference(newest, sequence) >= capacity
             ) return false
-            if (pending.keys.any { sequenceDifference(it, packet.sequence) >= capacity }) return false
-            expected = packet.sequence
-            distance = 0
+            expected = sequence
+        } else if (distance >= capacity) {
+            // Reset on a forward discontinuity of the primary stream only.
+            flush(sequence)
         }
-        if (distance >= capacity) {
-            // UxPlay also flushes on sequence-window overflow; memory and loss recovery stay bounded.
-            flush(packet.sequence)
-        }
-        if (pending.containsKey(packet.sequence)) return false
-        if (firstArrivalUs == null) firstArrivalUs = nowUs
-        pending[packet.sequence] = Entry(packet, nowUs)
+        val index = sequence and mask
+        if (slots[index] != null) return false
+        if (newest == -1) firstArrivalUs = nowUs
+        if (size == 0 || sequenceDifference(sequence, newest) > 0) newest = sequence
+        slots[index] = packet
+        arrivals[index] = nowUs
+        size++
         return true
     }
 
+    /** Late control traffic must never establish a new stream or reset its sequence window. */
+    fun offerResent(packet: RaopRtpPacket, nowUs: Long): Boolean {
+        if (size == 0 || sequenceDifference(packet.sequence, expected) < 0 ||
+            sequenceDifference(packet.sequence, newest) >= 0
+        ) return false
+        return offer(packet, nowUs)
+    }
+
     fun poll(nowUs: Long): RaopRtpPacket? {
-        if (pending.isEmpty()) return null
-        if (nowUs - (firstArrivalUs ?: nowUs) < startupHoldUs) return null
-        var sequence = expected ?: return null
-        var entry = pending.remove(sequence)
-        if (entry == null) {
-            val next = pending.values.minBy { sequenceDifference(it.packet.sequence, sequence) }
-            val since = gapSinceUs ?: next.arrivedUs.also { gapSinceUs = it }
-            if (nowUs - since < gapWaitUs) return null
-            sequence = next.packet.sequence
-            entry = pending.remove(sequence) ?: return null
+        if (size == 0 || nowUs - firstArrivalUs < startupHoldUs) return null
+        var index = expected and mask
+        if (slots[index] == null) {
+            if (nowUs - gapStartUs() < gapWaitUs) return null
+            index = (expected + missingCount()) and mask
         }
-        expected = (sequence + 1) and 0xffff
-        lastPolledArrivalUs = entry.arrivedUs
-        emitted = true
-        gapSinceUs = null
-        lastResendUs = null
-        return entry.packet
+        val packet = checkNotNull(slots[index])
+        slots[index] = null
+        size--
+        expected = (packet.sequence + 1) and 0xffff
+        lastPolledArrivalUs = arrivals[index]
+        fixedSequence = true
+        gapSinceUs = Long.MIN_VALUE
+        // A partially repaired range is still in flight. Do not request its remainder
+        // again on each arriving packet. An unrelated gap gets its own retry timer.
+        if (requestedUntil == -1 || sequenceDifference(expected, requestedUntil) >= 0) {
+            retryUs = Long.MIN_VALUE
+            requestedUntil = -1
+        }
+        return packet
+    }
+
+    private fun missingCount(): Int {
+        for (count in 1 until capacity) {
+            if (slots[(expected + count) and mask] != null) return count
+        }
+        error("Missing packet in nonempty reorder window")
+    }
+
+    // Start at the oldest evidence for this gap. A nearer out-of-order arrival or a
+    // partial retransmission must not buy another full loss window.
+    private fun gapStartUs(): Long {
+        if (gapSinceUs == Long.MIN_VALUE) {
+            var oldest = Long.MAX_VALUE
+            for (i in slots.indices) if (slots[i] != null) oldest = minOf(oldest, arrivals[i])
+            gapSinceUs = oldest
+            retryUs = maxOf(retryUs, oldest + 5_000L)
+        }
+        return gapSinceUs
     }
 
     fun resendDue(nowUs: Long): Missing? {
-        val sequence = expected ?: return null
-        if (pending.isEmpty() || pending.containsKey(sequence)) return null
-        val next = pending.values.minBy { sequenceDifference(it.packet.sequence, sequence) }
-        val since = gapSinceUs ?: next.arrivedUs.also { gapSinceUs = it }
-        if (nowUs - since < 5_000L || nowUs - since >= gapWaitUs) return null
-        val last = lastResendUs
-        if (last != null && nowUs - last < 20_000L) return null
-        lastResendUs = nowUs
-        return Missing(sequence, sequenceDifference(next.packet.sequence, sequence))
+        if (size == 0 || slots[expected and mask] != null) return null
+        if (nowUs - gapStartUs() >= gapWaitUs || nowUs < retryUs) return null
+        val count = missingCount()
+        retryUs = nowUs + 20_000L
+        requestedUntil = (expected + count) and 0xffff
+        return Missing(expected, count)
+    }
+
+    /** Absolute wake time after draining packets and servicing any due resend. */
+    fun nextWakeUs(nowUs: Long, canResend: Boolean): Long {
+        if (size == 0) return Long.MAX_VALUE
+        val startupUs = firstArrivalUs + startupHoldUs
+        if (slots[expected and mask] != null) return startupUs
+        val expiresUs = gapStartUs() + gapWaitUs
+        val pollUs = maxOf(startupUs, expiresUs)
+        return if (canResend && nowUs < expiresUs) minOf(pollUs, retryUs) else pollUs
     }
 
     fun flush(seq: Int? = null) {
         require(seq == null || seq in 0..65535)
-        pending.clear()
+        slots.fill(null)
+        size = 0
         lastPolledArrivalUs = 0L
-        expected = seq
-        firstArrivalUs = null
-        gapSinceUs = null
-        lastResendUs = null
-        emitted = false
+        expected = seq ?: -1
+        newest = -1
+        gapSinceUs = Long.MIN_VALUE
+        retryUs = Long.MIN_VALUE
+        requestedUntil = -1
         fixedSequence = seq != null
     }
 
     companion object {
+        fun lossWindowUs(playoutDelayUs: Long): Long = minOf(60_000L, playoutDelayUs / 2L)
         fun sequenceDifference(end: Int, start: Int): Int = (end - start).toShort().toInt()
     }
 }

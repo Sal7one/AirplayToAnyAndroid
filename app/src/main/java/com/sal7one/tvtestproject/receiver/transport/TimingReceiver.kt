@@ -30,7 +30,6 @@ class TimingReceiver(
         socket = DatagramSocket(null)
         try {
             socket.bind(InetSocketAddress(0))
-            socket.soTimeout = 100
         } catch (error: Throwable) {
             socket.close()
             throw error
@@ -55,6 +54,7 @@ class TimingReceiver(
         var lastLocalReceive = 0L
         var nextRequestUs = clock.nowUs()
         var requestsSent = 0
+        var timeoutMs = 0
         try {
             while (running) {
                 val nowUs = clock.nowUs()
@@ -65,16 +65,23 @@ class TimingReceiver(
                     while (pending.size > 8) pending.remove(pending.keys.first())
                     socket.send(DatagramPacket(request, request.size, peer, remotePort))
                     requestsSent++
-                    nextRequestUs = nowUs + if (requestsSent < 8) 250_000L else 3_000_000L
+                    nextRequestUs = nowUs + if (requestsSent < 8) 250_000L else STEADY_INTERVAL_US
                 }
                 try {
+                    // Sleep until the next request or an incoming datagram. Socket
+                    // close interrupts receive immediately, including during shutdown.
+                    val remainingMs = receiveTimeoutMs(nextRequestUs - clock.nowUs())
+                    if (timeoutMs != remainingMs) {
+                        socket.soTimeout = remainingMs
+                        timeoutMs = remainingMs
+                    }
                     datagram.length = bytes.size
                     socket.receive(datagram)
                 } catch (_: SocketTimeoutException) {
                     continue
                 }
                 val receivedAtUs = clock.nowUs()
-                if (datagram.address != peer || datagram.port != remotePort) continue
+                if (!running || datagram.address != peer || datagram.port != remotePort) continue
                 val packet = RaopTimingPacket.parse(bytes, datagram.length) ?: continue
                 if (packet.isRequest) {
                     // Reply with distinct originate, receive and transmit stamps, not an echo.
@@ -82,9 +89,10 @@ class TimingReceiver(
                         clock.localNtpTimestamp(receivedAtUs), clock.localNtpTimestamp())
                     socket.send(DatagramPacket(response, response.size, peer, remotePort))
                 } else {
-                    val sentAtUs = pending.remove(packet.originate) ?: continue
+                    val sentAtUs = pending[packet.originate] ?: continue
                     if (packet.transmit in seenTransmit) continue
                     if (clock.observeTiming(packet.receive, packet.transmit, sentAtUs, receivedAtUs)) {
+                        pending.remove(packet.originate)
                         seenTransmit.addLast(packet.transmit)
                         if (seenTransmit.size > 8) seenTransmit.removeFirst()
                         lastRemoteTransmit = packet.transmit
@@ -93,13 +101,14 @@ class TimingReceiver(
                 }
             }
         } catch (error: Exception) {
-            if (running) {
+            synchronized(lifecycle) {
+                if (!running) return
                 failure = error
                 running = false
                 closed = true
                 socket.close()
-                onFailure(error)
             }
+            onFailure(error)
         }
     }
 
@@ -119,6 +128,14 @@ class TimingReceiver(
                 throw IllegalStateException("Timing shutdown interrupted")
             }
         }
+    }
+
+    internal companion object {
+        private const val STEADY_INTERVAL_US = 3_000_000L
+
+        // Round up. A zero socket timeout would block indefinitely.
+        fun receiveTimeoutMs(remainingUs: Long): Int =
+            ((remainingUs.coerceIn(1L, STEADY_INTERVAL_US) + 999L) / 1_000L).toInt()
     }
 }
 

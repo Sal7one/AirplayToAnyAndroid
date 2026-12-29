@@ -8,7 +8,16 @@ internal object NativeAvcParser {
 
     fun parse(payload: ByteArray, lengthSize: Int): H264Config.AccessUnit {
         val metadata = IntArray(3)
-        val annexB = nativeParse(payload, lengthSize, metadata)
+        require(payload.size in 1..H264Config.MAX_ACCESS_UNIT_BYTES) { "Invalid AVC access-unit size" }
+        // A four-byte length converts in place. Keep the caller's framing intact
+        // and transfer the single output copy to the decoder after validation.
+        val buffer = if (lengthSize == 4) payload.copyOf() else payload
+        val annexB = try {
+            nativeParse(buffer, lengthSize, metadata)
+        } catch (error: Throwable) {
+            if (buffer !== payload) buffer.fill(0)
+            throw error
+        }
         // Configuration changes are rare and retain the independently tested SPS/PPS parser.
         if (metadata[0] and 4 != 0) {
             annexB.fill(0)

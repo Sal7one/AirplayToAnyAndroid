@@ -2,8 +2,48 @@ package com.sal7one.tvtestproject.receiver.transport
 
 import org.junit.Assert.*
 import org.junit.Test
+import java.net.DatagramPacket
+import java.net.DatagramSocket
+import java.net.InetAddress
 
 class TimingReceiverTest {
+    @Test fun waitsUntilTheRequestDeadlineWithoutIdlePollingOrInfiniteTimeouts() {
+        assertEquals(3_000, TimingReceiver.receiveTimeoutMs(3_000_000))
+        assertEquals(250, TimingReceiver.receiveTimeoutMs(249_001))
+        assertEquals(1, TimingReceiver.receiveTimeoutMs(1))
+        assertEquals(1, TimingReceiver.receiveTimeoutMs(0))
+        assertEquals(1, TimingReceiver.receiveTimeoutMs(-1))
+    }
+
+    @Test fun invalidReplyCannotConsumeTheOutstandingRequestAndCloseUnblocksReceive() {
+        val address = InetAddress.getLoopbackAddress()
+        val clock = SessionClock(monotonicNanos = { 1_000_000_000L }, wallMillis = { 1000L })
+        DatagramSocket(0, address).use { peer ->
+            peer.soTimeout = 3000
+            val receiver = TimingReceiver(address, peer.localPort, clock)
+            fun receive(): RaopTimingPacket {
+                val packet = DatagramPacket(ByteArray(128), 128)
+                peer.receive(packet)
+                return checkNotNull(RaopTimingPacket.parse(packet.data, packet.length))
+            }
+            fun send(bytes: ByteArray) = peer.send(DatagramPacket(bytes, bytes.size, address, receiver.port))
+
+            receiver.use {
+                receiver.start()
+                val request = receive()
+                val remote = SessionClock.ntpFromUnixUs(500_000)
+                send(RaopTimingPacket.reply(request, 0L, remote))
+                send(RaopTimingPacket.reply(request, remote, remote))
+                // Reading the response to a later probe synchronizes with the worker.
+                send(RaopTimingPacket.request(1234L))
+                assertEquals(1234L, receive().originate)
+                assertEquals(1_000_000L, clock.remoteNtpToLocalUs(remote))
+            }
+            receiver.close()
+            assertNull(receiver.failure)
+        }
+    }
+
     @Test fun requestUsesUxPlayNtpLayoutAndBigEndianTimestamp() {
         val transmit = 0x0102030405060708L
         val request = RaopTimingPacket.request(transmit)

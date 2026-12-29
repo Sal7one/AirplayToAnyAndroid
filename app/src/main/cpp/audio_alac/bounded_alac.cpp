@@ -49,6 +49,12 @@ void Decoder::flush() {
 }
 
 std::vector<uint8_t> Decoder::decode(const uint8_t* packet, size_t size) {
+    std::vector<uint8_t> output;
+    decodeInto(packet, size, output);
+    return output;
+}
+
+void Decoder::decodeInto(const uint8_t* packet, size_t size, std::vector<uint8_t>& output) {
     if (packet == nullptr || size == 0 || size > kMaxPacketBytes)
         throw std::invalid_argument("ALAC packet must contain 1..65536 bytes");
     BitBuffer bits;
@@ -61,13 +67,12 @@ std::vector<uint8_t> Decoder::decode(const uint8_t* packet, size_t size) {
         flush();
         throw std::invalid_argument("Malformed, truncated, or unsupported ALAC frame");
     }
-    std::vector<uint8_t> output(static_cast<size_t>(count) * 4);
+    output.resize(static_cast<size_t>(count) * 4);
     for (size_t i = 0; i < static_cast<size_t>(count) * 2; ++i) {
         const auto value = static_cast<uint16_t>(pcm_[i]);
         output[2 * i] = static_cast<uint8_t>(value);
         output[2 * i + 1] = static_cast<uint8_t>(value >> 8);
     }
-    return output;
 }
 
 }  // namespace fossmirror::alac

@@ -20,6 +20,7 @@ public:
     Decoder& operator=(const Decoder&) = delete;
 
     std::vector<uint8_t> decode(const uint8_t* packet, size_t size);
+    void decodeInto(const uint8_t* packet, size_t size, std::vector<uint8_t>& output);
     void flush();
 
 private:

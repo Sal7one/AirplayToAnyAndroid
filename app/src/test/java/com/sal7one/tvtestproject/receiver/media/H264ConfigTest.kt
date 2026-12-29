@@ -180,6 +180,20 @@ class H264ConfigTest {
         }
     }
 
+    @Test fun fourByteConversionRewritesAllLengthBytesAndOwnsEachOutput() {
+        val large = ByteArray(65_794) { 0x55 }.apply { this[0] = 6 }
+        val sets = listOf(sps(), pps())
+        val nals = sets + listOf(large, slice(true))
+        val wire = lengthPrefixed(nals, 4)
+        val saved = wire.copyOf()
+        val unit = H264Config.parseAccessUnit(wire, 4)
+        assertArrayEquals(saved, wire)
+        wire.fill(0)
+        assertArrayEquals(annexB(nals), unit.annexB)
+        assertArrayEquals(sets[0], unit.sps.single())
+        assertArrayEquals(sets[1], unit.pps.single())
+    }
+
     @Test fun nonIdrAndParameterOnlyUnitsAreIdentified() {
         val dependent = H264Config.parseAccessUnit(lengthPrefixed(listOf(slice(idr = false)), 4), 4)
         assertFalse(dependent.isIdr)
